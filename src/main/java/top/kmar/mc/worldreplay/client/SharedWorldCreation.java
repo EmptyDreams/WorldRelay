@@ -1,6 +1,7 @@
 package top.kmar.mc.worldreplay.client;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.toasts.SystemToast;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.worldselection.CreateWorldScreen;
 import net.minecraft.client.gui.screens.worldselection.WorldOpenFlows;
@@ -19,6 +20,7 @@ import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.client.event.ToastAddEvent;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
@@ -990,6 +992,18 @@ public final class SharedWorldCreation {
     @SubscribeEvent
     public static void onJoined(ClientPlayerNetworkEvent.LoggingIn event) {
         SharedWorldConnection.joined(event.getConnection());
+    }
+
+    @SubscribeEvent
+    public static void onInsecureChatToast(ToastAddEvent event) {
+        if (event.getToast().getToken() != SystemToast.SystemToastId.UNSECURE_SERVER_WARNING) return;
+        Minecraft client = Minecraft.getInstance();
+        var listener = client.getConnection();
+        if (listener == null || SharedWorldConnection.worldId(listener.getConnection(), listener.getServerData()) == null) return;
+
+        event.setCanceled(true);
+        client.gui.getChat().addMessage(Component.translatable("multiplayer.unsecureserver.toast.title")
+            .append(": ").append(Component.translatable("multiplayer.unsecureserver.toast")));
     }
 
     @SubscribeEvent
