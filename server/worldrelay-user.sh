@@ -95,10 +95,23 @@ prompt_release() {
             *) printf '%s\n' '请输入 1 或 2。' >&2 ;;
         esac
     done
+    RELEASE_URL=https://github.com/EmptyDreams/WorldRelay/releases/download/$RELEASE_TAG
+    printf '%s\n' '1. GitHub 直连（默认）' '2. GH-Proxy（gh-proxy.org）' '3. 手动填写镜像地址' >&2
     while :; do
-        prompt '输入下载镜像地址（回车使用 GitHub）>' RELEASE_URL || die '已取消操作。'
+        prompt '选择下载来源（回车直连）>' answer || die '已取消操作。'
+        case $answer in
+            ''|1) return ;;
+            2) RELEASE_URL=https://gh-proxy.org/$RELEASE_URL; return ;;
+            3) break ;;
+            *) printf '%s\n' '请输入 1、2 或 3。' >&2 ;;
+        esac
+    done
+    printf '%s\n' '填写包含组合包和 SHA256SUMS 的目录，或填写以 .tar.gz 结尾的组合包链接。' >&2
+    printf '目录示例\n  https://mirror.example/%s\n' "$RELEASE_URL" >&2
+    while :; do
+        prompt '输入镜像地址 >' RELEASE_URL || die '已取消操作。'
         case $RELEASE_URL in
-            ''|http://?*|https://?*) break ;;
+            http://?*|https://?*) return ;;
             *) printf '%s\n' '请输入 HTTP(S) 地址。' >&2 ;;
         esac
     done
@@ -119,8 +132,7 @@ download_release() {
         java_version=$(run_as_owner "$java_command" -version 2>&1) || die 'JAR 版需要 Java 21 或更高版本。'
         [[ $java_version =~ version[[:space:]]+\"([0-9]+) && ${BASH_REMATCH[1]} -ge 21 ]] || die 'JAR 版需要 Java 21 或更高版本。'
     fi
-    base=${RELEASE_URL:-https://github.com/EmptyDreams/WorldRelay/releases/download/$RELEASE_TAG}
-    base=${base%/}
+    base=${RELEASE_URL%/}
     if [[ $base == *.tar.gz ]]; then
         [[ ${base##*/} == "$asset" ]] || die "软件包应为 $asset"
         url=$base

@@ -55,7 +55,9 @@ bash worldrelay-user.sh
 
 选择「安装并初始化」或「更新」后，按提示输入服务端 Release 版本（例如 `0.5.0`）或完整标签（例如 `server-0.5.0`），再选择原生版或 JAR 版。要安装使用旧格式发布的版本，请输入完整的旧标签，例如 `server-v0.4.1`。
 
-下载镜像地址直接回车即从 GitHub 下载，也可以输入包含发布包和 `SHA256SUMS` 的 HTTP(S) 目录，例如 `https://mirror.example/https://github.com/EmptyDreams/WorldRelay/releases/download/server-0.5.0`。如果输入发布包的直接地址，脚本会在同一目录下载 `SHA256SUMS`。
+选择下载来源时，直接回车或选 `1` 使用 GitHub 直连。选 `2` 使用内置的 GH-Proxy（`gh-proxy.org`），脚本会自动拼接下载地址。选 `3` 手动填写镜像地址，脚本会根据所选标签显示示例。
+
+自定义镜像地址可以是包含组合包和 `SHA256SUMS` 的 HTTP(S) 目录，例如 `https://mirror.example/https://github.com/EmptyDreams/WorldRelay/releases/download/server-0.5.0`。也可以填写以 `.tar.gz` 结尾的组合包链接，脚本会在同一目录下载 `SHA256SUMS`。
 
 首次安装默认使用原生版，更新默认沿用已安装的版本类型。更新在下载和校验通过后才会停机，原来运行的服务会在更新成功后重新启动。安装和更新会保留已有配置和数据。如果中途失败，从菜单重新选择该操作并按提示输入原来选项即可重试。
 
