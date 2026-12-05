@@ -42,6 +42,7 @@ final class SharedWorldSync {
         JsonObject ticket = request(settings, user, session, "download", id, null);
         String expected = ClientJson.requiredString(ticket, "manifestHash");
         boolean verified = false;
+        progress.phase(VERIFYING);
         try {
             var cached = SnapshotManifest.read(payload.resolve(SnapshotManifest.FILE_NAME), expected);
             SnapshotFiles.verify(payload.resolve("world"), cached);
@@ -159,6 +160,7 @@ final class SharedWorldSync {
                                        LocalWorldSessionStore store, Path payload, String id, String hash, boolean checkpoint,
                                        WorldTransferProgress progress) throws IOException {
         JsonObject ticket = request(settings, user, session, checkpoint ? "checkpoint-upload" : "upload", id, null);
+        progress.phase(VERIFYING);
         SnapshotManifest manifest = SnapshotManifest.read(payload.resolve(SnapshotManifest.FILE_NAME), hash);
         SnapshotFiles.verify(payload.resolve("world"), manifest);
         run(game, settings, store, payload, ticket, true, progress);

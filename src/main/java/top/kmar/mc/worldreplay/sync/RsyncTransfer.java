@@ -2,7 +2,6 @@ package top.kmar.mc.worldreplay.sync;
 
 import top.kmar.worldrelay.sync.RsyncCommand;
 
-import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -13,10 +12,12 @@ import java.nio.file.attribute.*;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** 独立子进程，无 Shell；凭据在临时私有目录中，输出有界且不进入日志。 */
@@ -24,9 +25,12 @@ public final class RsyncTransfer {
 
     private static final Pattern PROGRESS_LINE = Pattern.compile(
         "\\s*[0-9][0-9,.]*(?:[kKMGTPE]i?B?|B)?\\s+(\\d{1,3})%\\s+"
-            + "([0-9]+(?:\\.[0-9]+)?\\s*[kKMGTPE]?i?B/s)\\s+(?:\\d+|\\?{2}):[0-9?]{2}:[0-9?]{2}"
+            + "([0-9][0-9,.]*\\s*[kKMGTPE]?i?B/s)\\s+(?:\\d+|\\?{2}):[0-9?]{2}:[0-9?]{2}"
             + "(?:\\s+\\(xfr#\\d+, (?:ir|to)-chk=\\d+/\\d+\\))?\\s*");
     private static final Pattern STAT_LINE = Pattern.compile("(Literal|Matched) data: ([0-9,]+) bytes\\s*");
+    private static final Pattern FILE_COUNT = Pattern.compile("(?:receiving file list \\.\\.\\. )?([0-9,]+) files? to consider\\s*");
+    private static final String ITEM_PREFIX = "WORLDRELAY-ITEM ";
+    private static final Pattern ITEM_LINE = Pattern.compile(ITEM_PREFIX + "[.>ch][fdLDS].{9} ([0-9]+)\\s*");
 
     private RsyncTransfer() {
     }
@@ -51,7 +55,7 @@ public final class RsyncTransfer {
 
     }
 
-    /** rsync 增量重建的进度和速度，可能包含接收端复用的数据。 */
+    /** rsync 增量重建的进度和速度，缺少字节进度时按已处理条目计数。 */
     public record Progress(int percent, String rate) {
 
     }
@@ -125,8 +129,18 @@ public final class RsyncTransfer {
             + quote(config.toAbsolutePath().toString().replace('\\', '/')) + " -p " + transfer.port();
         List<String> args = new ArrayList<>();
         args.add(tools.rsync().toAbsolutePath().toString());
-        // progress2 仅影响本地输出，服务端模板和远端 rrsync 参数保持原样。
+        // 先确定存档总量，避免递归扫描新增目录时整体进度回退。
+        args.add("--no-inc-recursive");
+        // 进度输出到管道时也及时刷新。
         args.add("--info=progress2");
+        args.add("--outbuf=N");
+        if (!transfer.upload()) {
+            // 内置 Windows rsync 拉取时可能没有 progress2。%b 让条目在完成后输出，重复 -i 也报告复用的条目。
+            args.add("--info=flist2");
+            args.add("--itemize-changes");
+            args.add("--itemize-changes");
+            args.add("--out-format=" + ITEM_PREFIX + "%i %b");
+        }
         // 受管工作目录作为 cwd，避免 Windows 的盘符被当成 HOST:PATH。
         for (String argument : transfer.arguments()) {
             args.add(argument.equals(RsyncCommand.SSH_PLACEHOLDER) ? ssh : argument);
@@ -161,34 +175,92 @@ public final class RsyncTransfer {
     }
 
     static Result readOutput(InputStream input, Consumer<Progress> onProgress) throws IOException {
-        var progress = PROGRESS_LINE.matcher("");
-        var stat = STAT_LINE.matcher("");
-        long literalBytes = 0, matchedBytes = 0;
-        var buffer = new BufferedInputStream(input);
+        var output = new TransferOutput(onProgress);
+        byte[] chunk = new byte[8192];
         byte[] line = new byte[512];
         int length = 0;
-        // rsync 用 CR 覆写进度；逐条读取也让结尾的统计不受此前输出总量影响。
+        boolean reported = false;
+        // rsync 在下一条进度前写 CR。当前数据块已包含完整样本时直接发布，不等下一个分隔符。
         while (true) {
-            int value = buffer.read();
-            if (value != '\r' && value != '\n' && value != -1) {
-                if (length < line.length) line[length++] = (byte) value;
-                continue;
-            }
-            if (length > 0 && length < line.length) {
-                String text = new String(line, 0, length, StandardCharsets.UTF_8);
-                if (progress.reset(text).matches()) {
-                    int percent = Integer.parseInt(progress.group(1));
-                    if (percent <= 100) onProgress.accept(new Progress(percent, progress.group(2)));
-                } else if (stat.reset(text).matches()) {
-                    try {
-                        long count = Long.parseLong(stat.group(2).replace(",", ""));
-                        if (stat.group(1).equals("Literal")) literalBytes = count;
-                        else matchedBytes = count;
-                    } catch (NumberFormatException ignored) { /* 统计输出不参与存档校验。 */ }
+            int count = input.read(chunk);
+            int limit = Math.max(0, count);
+            for (int i = 0; i <= limit; i++) {
+                boolean chunkEnded = i == limit;
+                boolean lineEnded = count == -1 || !chunkEnded && (chunk[i] == '\r' || chunk[i] == '\n');
+                if (!lineEnded && !chunkEnded) {
+                    if (length < line.length) line[length++] = chunk[i];
+                    continue;
+                }
+                if (!reported && length > 0 && length < line.length) {
+                    reported = output.read(new String(line, 0, length, StandardCharsets.UTF_8), lineEnded);
+                }
+                if (lineEnded) {
+                    length = 0;
+                    reported = false;
                 }
             }
-            if (value == -1) return new Result(literalBytes, matchedBytes);
-            length = 0;
+            if (count == -1) return new Result(output.literalBytes, output.matchedBytes);
+        }
+    }
+
+    private static final class TransferOutput {
+        private final Consumer<Progress> listener;
+        private final Matcher progress = PROGRESS_LINE.matcher("");
+        private final Matcher stat = STAT_LINE.matcher("");
+        private final Matcher fileCount = FILE_COUNT.matcher("");
+        private final Matcher item = ITEM_LINE.matcher("");
+        private long literalBytes, matchedBytes, totalItems, finishedItems, rateAt, rateBytes;
+        private int lastPercent;
+        private String rate = "—";
+        private boolean hasByteProgress;
+
+        private TransferOutput(Consumer<Progress> listener) {
+            this.listener = listener;
+        }
+
+        boolean read(String line, boolean lineEnded) {
+            if (progress.reset(line).matches()) {
+                int percent = Integer.parseInt(progress.group(1));
+                if (percent >= lastPercent && percent <= 100) {
+                    hasByteProgress = true;
+                    publish(percent, progress.group(2));
+                }
+                return true;
+            }
+            if (!lineEnded) return false;
+            try {
+                if (stat.reset(line).matches()) {
+                    long bytes = Long.parseLong(stat.group(2).replace(",", ""));
+                    if (stat.group(1).equals("Literal")) literalBytes = bytes;
+                    else matchedBytes = bytes;
+                } else if (!hasByteProgress && totalItems == 0 && fileCount.reset(line).matches()) {
+                    totalItems = Long.parseLong(fileCount.group(1).replace(",", ""));
+                    rateAt = System.nanoTime();
+                } else if (!hasByteProgress && finishedItems < totalItems && item.reset(line).matches()) {
+                    reportItem(Long.parseLong(item.group(1)));
+                }
+            } catch (NumberFormatException ignored) { /* 统计与进度输出不参与存档校验。 */ }
+            return false;
+        }
+
+        private void reportItem(long bytes) {
+            int percent = (int) (100.0 * ++finishedItems / totalItems);
+            rateBytes += bytes;
+            long now = System.nanoTime();
+            long duration = now - rateAt;
+            if (duration >= TimeUnit.SECONDS.toNanos(1)) {
+                double kibPerSecond = rateBytes * 1_000_000_000.0 / duration / 1024;
+                rate = kibPerSecond >= 1024 ? String.format(Locale.ROOT, "%.2f MiB/s", kibPerSecond / 1024)
+                    : String.format(Locale.ROOT, "%.2f KiB/s", kibPerSecond);
+                rateBytes = 0;
+                rateAt = now;
+            } else if (percent == lastPercent) return;
+            publish(percent, rate);
+        }
+
+        private void publish(int percent, String rate) {
+            lastPercent = percent;
+            listener.accept(new Progress(percent, rate));
         }
     }
 

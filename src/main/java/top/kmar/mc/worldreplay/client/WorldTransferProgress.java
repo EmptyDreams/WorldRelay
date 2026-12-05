@@ -9,6 +9,10 @@ final class WorldTransferProgress {
     enum Phase { PREPARING, TRANSFERRING, VERIFYING, PUBLISHING }
 
     record State(Phase phase, RsyncTransfer.Progress sample, long updatedAt) {
+        int percent() {
+            return sample == null ? 0 : sample.percent();
+        }
+
         String currentRate() {
             return sample != null && System.nanoTime() - updatedAt < TimeUnit.SECONDS.toNanos(3) ? sample.rate() : "—";
         }

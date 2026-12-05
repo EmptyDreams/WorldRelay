@@ -1,13 +1,16 @@
 package top.kmar.mc.worldreplay.sync;
 
+import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import top.kmar.worldrelay.sync.RsyncCommand;
 
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -27,13 +30,19 @@ class RsyncTransferTest {
         assertTrue(push.contains("--checksum"));
         assertTrue(push.contains("--delete-delay"));
         assertTrue(push.contains("--info=progress2"));
-        assertFalse(upload.arguments().contains("--info=progress2"));
+        assertTrue(push.contains("--outbuf=N"));
+        assertTrue(push.contains("--no-inc-recursive"));
+        assertTrue(Collections.disjoint(upload.arguments(), List.of("--info=progress2", "--outbuf=N", "--no-inc-recursive")));
         assertFalse(push.contains("--inplace"));
         assertEquals("./", push.get(push.size() - 2));
         assertEquals("work@[2001:db8::1]:./", push.getLast());
         assertTrue(push.get(push.indexOf("-e") + 1).contains("SSH 目录/ssh.exe\" -F \""));
         var pull = RsyncTransfer.command(tools, RsyncCommand.create("2001:db8::1", 2222, "work", false), root.resolve("ssh.conf"));
         assertTrue(pull.contains("--info=progress2"));
+        assertTrue(pull.contains("--outbuf=N"));
+        assertTrue(pull.contains("--no-inc-recursive"));
+        assertTrue(pull.contains("--info=flist2"));
+        assertEquals(2, Collections.frequency(pull, "--itemize-changes"));
         assertEquals(push.getLast(), pull.get(pull.size() - 2));
         assertEquals("./", pull.getLast());
     }
@@ -52,6 +61,52 @@ class RsyncTransferTest {
         assertEquals(List.of(new RsyncTransfer.Progress(25, "1.25MB/s"),
             new RsyncTransfer.Progress(50, "512.00kB/s"), new RsyncTransfer.Progress(100, "865KiB/s")), samples);
         assertEquals(new RsyncTransfer.Result(1024, 130048), result);
+    }
+
+    @Test
+    void publishesAnUnterminatedSampleWithoutWaitingForAnotherRead() throws Exception {
+        var samples = new ArrayList<RsyncTransfer.Progress>();
+        var first = new RsyncTransfer.Progress(25, "1,024B/s");
+        var chunks = List.of("\r        4,096B  25%  1,024B/s    0:00:", "12  ", "\r\nLiteral data: 4,096 bytes");
+        var input = new InputStream() {
+            private int next;
+
+            @Override
+            public int read() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public int read(byte @NotNull [] target, int offset, int length) {
+                if (next == 1) assertTrue(samples.isEmpty());
+                if (next == 2) assertEquals(List.of(first), samples);
+                if (next == chunks.size()) return -1;
+                byte[] bytes = chunks.get(next++).getBytes(StandardCharsets.UTF_8);
+                System.arraycopy(bytes, 0, target, offset, bytes.length);
+                return bytes.length;
+            }
+        };
+        assertEquals(new RsyncTransfer.Result(4096, 0), RsyncTransfer.readOutput(input, samples::add));
+        assertEquals(List.of(first), samples);
+    }
+
+    @Test
+    void countsCompletedDownloadItemsWhenRsyncDoesNotReportByteProgress() throws Exception {
+        String output = """
+            receiving file list ... 5 files to consider
+            WORLDRELAY-ITEM .d          0
+            WORLDRELAY-ITEM cd+++++++++ 0
+            WORLDRELAY-ITEM >f+++++++++ 1048740
+            WORLDRELAY-ITEM *deleting   0
+            WORLDRELAY-ITEM cd+++++++++ 0
+            WORLDRELAY-ITEM .f          0
+            Literal data: 1,048,576 bytes
+            Matched data: 0 bytes
+            """;
+        var samples = new ArrayList<RsyncTransfer.Progress>();
+        var result = RsyncTransfer.readOutput(new ByteArrayInputStream(output.getBytes(StandardCharsets.UTF_8)), samples::add);
+        assertEquals(List.of(20, 40, 60, 80, 100), samples.stream().map(RsyncTransfer.Progress::percent).toList());
+        assertEquals(new RsyncTransfer.Result(1_048_576, 0), result);
     }
 
     /** 验证凭据输出隐藏私钥，并拒绝通过用户名或主机公钥注入命令参数。 */

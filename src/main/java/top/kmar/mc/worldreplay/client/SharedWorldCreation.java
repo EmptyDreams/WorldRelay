@@ -727,11 +727,12 @@ public final class SharedWorldCreation {
             if (progress == null || now < nextCheckpointDisplay) return;
             nextCheckpointDisplay = now + 1_000;
             var state = progress.state();
-            var sample = state.sample();
-            Component message = sample == null
-                ? Component.translatable(state.phase() == WorldTransferProgress.Phase.PUBLISHING
-                    ? "worldrelay.transfer.publishing" : "worldrelay.checkpoint.uploading")
-                : Component.translatable("worldrelay.transfer.progress", sample.percent() + "%", state.currentRate());
+            Component message = switch (state.phase()) {
+                case TRANSFERRING -> Component.translatable("worldrelay.transfer.progress", state.percent() + "%", state.currentRate());
+                case PREPARING -> Component.translatable("worldrelay.checkpoint.uploading");
+                case VERIFYING -> Component.translatable("worldrelay.transfer.verifying");
+                case PUBLISHING -> Component.translatable("worldrelay.transfer.publishing");
+            };
             client.gui.setOverlayMessage(message, false);
         }
 

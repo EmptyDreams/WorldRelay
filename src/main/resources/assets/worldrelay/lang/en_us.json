@@ -25,7 +25,6 @@
   "worldrelay.creation.download_failed": "Download, verification or startup did not finish. Check networking, sync settings and mod versions, then retry. Saves and ownership are retained.",
   "worldrelay.creation.uploading": "Saving and uploading world changes... You will return to the shared world list after completion.",
   "worldrelay.transfer.preparing": "Preparing save for sync...",
-  "worldrelay.transfer.transferring": "Waiting for sync progress...",
   "worldrelay.transfer.progress": "%s · Sync speed %s",
   "worldrelay.transfer.verifying": "Verifying and preparing the local save...",
   "worldrelay.transfer.publishing": "Server is verifying and publishing the save...",
