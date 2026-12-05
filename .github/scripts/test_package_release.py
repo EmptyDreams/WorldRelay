@@ -51,6 +51,8 @@ class PackageReleaseTest(unittest.TestCase):
                     self.assertEqual(archive.extractfile("ADMIN.md").read(), b"admin usage [setup](README.md)")
                     for program in ("worldrelay-server", "worldrelay-admin"):
                         self.assertEqual(archive.getmember(program).mode, 0o755)
+                    self.assertNotIn("worldrelay-sudo.sh", archive.getnames())
+                    self.assertNotIn("worldrelay-user.sh", archive.getnames())
                     if "-jar-" in path.name:
                         self.assertEqual(archive.extractfile("worldrelay-server.jar").read(), b"portable server jar")
                         launcher = archive.extractfile("worldrelay-server").read()

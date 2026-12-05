@@ -9,3 +9,4 @@ src/main/resources/worldrelay/tools/** -text
 
 # Release launchers must also run after packaging from a Windows checkout.
 .github/release/* text eol=lf
+server/worldrelay-*.sh text eol=lf
