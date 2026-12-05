@@ -2,10 +2,10 @@ import shlex
 import tempfile
 import unittest
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CalledProcessError, CompletedProcess
 from unittest.mock import patch
 
-from acceptance_ssh import RsyncFixture
+from acceptance_ssh import RsyncFixture, ssh_daemon
 
 
 class RsyncFixtureTest(unittest.TestCase):
@@ -56,3 +56,49 @@ class RsyncFixtureTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "transfer direction"):
                 fixture.transfer(self.ticket(), root, upload=False)
             execute.assert_not_called()
+
+
+class SshDaemonTest(unittest.TestCase):
+    def test_stops_only_the_fixture_listener_after_success_or_workload_failure(self):
+        for workload_fails in (False, True):
+            with self.subTest(workload_fails=workload_fails), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                pid_file, config, log = (root / name for name in ("sshd.pid", "sshd.conf", "sshd.log"))
+                match = ["--pidfile", str(pid_file), "--exec", "/usr/sbin/sshd"]
+
+                def run(command, **options):
+                    self.assertTrue(options["check"])
+                    self.assertEqual(command[:4], ["sudo", "-n", "--", "start-stop-daemon"])
+                    if "--start" in command:
+                        self.assertEqual(command[4:], ["--start", "--background", "--output", str(log), *match,
+                                                       "--", "-D", "-e", "-f", str(config)])
+                        pid_file.write_text("1234\n", encoding="ascii")
+                    else:
+                        self.assertEqual(command[4:], ["--stop", "--oknodo", "--retry", "TERM/5/KILL/5", *match])
+                        pid_file.unlink()
+
+                with patch("acceptance_ssh.executable", side_effect=lambda name: name), \
+                        patch("acceptance_ssh.subprocess.run", side_effect=run) as execute, \
+                        patch("acceptance_ssh.socket.create_connection") as connect:
+                    daemon = ssh_daemon("/usr/sbin/sshd", config, pid_file, 2222, log)
+                    if workload_fails:
+                        with self.assertRaisesRegex(ValueError, "workload failure"), daemon:
+                            raise ValueError("workload failure")
+                    else:
+                        with daemon:
+                            self.assertTrue(pid_file.is_file())
+                    self.assertEqual(execute.call_count, 2)
+                    connect.assert_called_once_with(("127.0.0.1", 2222), timeout=0.5)
+                self.assertFalse(pid_file.exists())
+
+    def test_reports_failed_privileged_cleanup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            pid_file = root / "sshd.pid"
+            pid_file.touch()
+            with patch("acceptance_ssh.executable", side_effect=lambda name: name), \
+                    patch("acceptance_ssh.socket.create_connection"), \
+                    patch("acceptance_ssh.subprocess.run", side_effect=[None, CalledProcessError(2, "stop")]):
+                with self.assertRaisesRegex(RuntimeError, "SSH daemon did not shut down"):
+                    with ssh_daemon("/usr/sbin/sshd", root / "sshd.conf", pid_file, 2222, root / "sshd.log"):
+                        pass

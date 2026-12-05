@@ -63,6 +63,36 @@ class RsyncFixture:
 
 
 @contextmanager
+def ssh_daemon(sshd, config, pid_file, port, log):
+    supervisor = [executable("sudo"), "-n", "--", executable("start-stop-daemon")]
+    instance = ["--pidfile", str(pid_file), "--exec", sshd]
+    log.touch()
+    try:
+        subprocess.run([*supervisor, "--start", "--background", "--output", str(log), *instance,
+                        "--", "-D", "-e", "-f", str(config)],
+                       check=True, timeout=10, stdin=subprocess.DEVNULL)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if pid_file.is_file():
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                        break
+                except OSError:
+                    pass
+            time.sleep(0.05)
+        else:
+            raise RuntimeError(f"Isolated SSH daemon did not start; see {log}")
+        yield
+    finally:
+        # Stop the root-owned listener identified by its private PID file, even if startup or the workload failed.
+        try:
+            subprocess.run([*supervisor, "--stop", "--oknodo", "--retry", "TERM/5/KILL/5", *instance],
+                           check=True, timeout=15, stdin=subprocess.DEVNULL)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as failure:
+            raise RuntimeError(f"Isolated SSH daemon did not shut down; see {log}") from failure
+
+
+@contextmanager
 def running_ssh(root):
     import pwd
 
@@ -84,35 +114,14 @@ def running_ssh(root):
         keys.parent.mkdir(parents=True, mode=0o700)
         keys.parent.parent.chmod(0o700)
         config = directory / "sshd.conf"
+        pid_file = directory / "sshd.pid"
         config.write_text(f"ListenAddress 127.0.0.1\nPort {port}\nAllowUsers {user}\n"
                           f"HostKey {json.dumps(str(host), ensure_ascii=False)}\n"
                           f"AuthorizedKeysFile {json.dumps(str(keys), ensure_ascii=False)}\n"
-                          f"PidFile {json.dumps(str(directory / 'sshd.pid'), ensure_ascii=False)}\n"
+                          f"PidFile {json.dumps(str(pid_file), ensure_ascii=False)}\n"
                           "PermitRootLogin no\nUsePAM yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
                           "AuthenticationMethods publickey\nDisableForwarding yes\nPermitTTY no\nStrictModes no\n",
                           encoding="utf-8")
         # The runner account can be password-locked. PAM runs in the isolated daemon without changing that account.
-        log = root / "sshd.log"
-        with log.open("wb") as output:
-            process = subprocess.Popen([executable("sudo"), "-n", "--", sshd, "-D", "-e", "-f", str(config)],
-                                       stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
-            try:
-                deadline = time.monotonic() + 10
-                while True:
-                    if process.poll() is not None or time.monotonic() >= deadline:
-                        raise RuntimeError(f"Isolated SSH daemon did not start; see {log}")
-                    try:
-                        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                            break
-                    except OSError:
-                        time.sleep(0.05)
-                yield fixture
-            finally:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=5)
-                        raise RuntimeError(f"Isolated SSH daemon did not shut down; see {log}")
+        with ssh_daemon(sshd, config, pid_file, port, root / "sshd.log"):
+            yield fixture
