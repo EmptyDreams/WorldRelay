@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     tags:
-      - 'server-v*'
+      - 'server-[0-9]*'
 
 permissions:
   contents: read
@@ -271,7 +271,7 @@ jobs:
   release:
     name: Publish server and admin release
     needs: package
-    if: startsWith(github.ref, 'refs/tags/server-v')
+    if: startsWith(github.ref, 'refs/tags/server-') && !startsWith(github.ref, 'refs/tags/server-v')
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
@@ -290,6 +290,11 @@ jobs:
       - name: Verify and publish release assets
         working-directory: release-assets
         run: |
+          version="${RELEASE_TAG#server-}"
+          if [[ "$version" != [0-9]* || "$version" == */* ]]; then
+            echo '::error::Expected a release tag of the form server-<version>.'
+            exit 1
+          fi
           assets=(
             worldrelay-linux-arm64.tar.gz
             worldrelay-linux-x64.tar.gz
@@ -303,7 +308,6 @@ jobs:
           )
           for asset in "${assets[@]}"; do test -s "$asset"; done
           sha256sum -c SHA256SUMS
-          version="${RELEASE_TAG#server-v}"
           options=()
           if [[ "$version" == *-* ]]; then
             options+=(--prerelease)

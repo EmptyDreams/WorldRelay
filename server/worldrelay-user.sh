@@ -75,8 +75,12 @@ prompt() {
 prompt_release() {
     local answer default_edition=native default_name=原生
     while :; do
-        prompt '输入服务端 Release 版本（如 0.1.0）>' answer || die '已取消操作。'
-        RELEASE_VERSION=${answer#server-v}
+        prompt '输入服务端 Release 版本或标签（如 0.5.0 或 server-0.5.0）>' answer || die '已取消操作。'
+        case $answer in
+            server-v*) RELEASE_TAG=$answer; RELEASE_VERSION=${answer#server-v} ;; # 已发布的旧版本
+            server-*) RELEASE_TAG=$answer; RELEASE_VERSION=${answer#server-} ;;
+            *) RELEASE_TAG=server-$answer; RELEASE_VERSION=$answer ;;
+        esac
         if [[ $RELEASE_VERSION =~ ^[0-9][A-Za-z0-9._-]*$ ]]; then break; fi
         printf '%s\n' '请输入有效的 Release 版本。' >&2
     done
@@ -114,7 +118,7 @@ download_release() {
         java_version=$(run_as_owner "$java_command" -version 2>&1) || die 'JAR 版需要 Java 21 或更高版本。'
         [[ $java_version =~ version[[:space:]]+\"([0-9]+) && ${BASH_REMATCH[1]} -ge 21 ]] || die 'JAR 版需要 Java 21 或更高版本。'
     fi
-    base=${RELEASE_URL:-https://github.com/EmptyDreams/WorldRelay/releases/download/server-v$RELEASE_VERSION}
+    base=${RELEASE_URL:-https://github.com/EmptyDreams/WorldRelay/releases/download/$RELEASE_TAG}
     base=${base%/}
     if [[ $base == *.tar.gz ]]; then
         [[ ${base##*/} == "$asset" ]] || die "软件包应为 $asset"
