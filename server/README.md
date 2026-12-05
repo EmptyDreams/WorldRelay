@@ -16,9 +16,10 @@
 
 ## 在线配置助手
 
-如果不想研究 WorldReplay 的配置文件，或有些配置项看不明白，可以让 deepseek 来帮你填写配置项，注意对话中不要暴露你的私钥等隐私信息：
+如果不想研究 WorldReplay 的配置文件，或有些配置项看不明白，可以让 AI 来帮你填写配置项，注意对话中不要暴露你的私钥等隐私信息：
 
-https://chat.deepseek.com/share/37grx0wur6c00l0ogc
++ https://chatgpt.com/s/t_6b13f344cb808191a02bdc82c43393b4
++ https://www.doubao.com/thread/xtIp9u6SkRgtZxtSF
 
 ## 安装与运维
 
