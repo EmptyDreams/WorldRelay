@@ -25,11 +25,11 @@
 
 适用于 **Ubuntu 22.04+ / Debian 12+，x64 或 ARM64**。准备 Bash、`curl`、`tar`、`sha256sum`、`flock`、`rsync` 和 `rrsync`。原生 ARM64 版需要 glibc 2.28+。JAR 版需要 Java 21 或更高版本。
 
-从源码仓库的 `server/` 目录下载所需的部署脚本，放入一个专门存放 WorldRelay 文件的目录。安装会检查脚本所在目录，发现其他文件时会退出。直接运行脚本进入菜单，可选择安装并初始化、启动、重启、停机、卸载、更新或启动管理器。
+按账户类型从源码仓库的 `server/` 目录下载一个对应的部署脚本，放入一个专门存放 WorldRelay 文件的目录。安装会检查脚本所在目录，发现其他文件时会退出。直接运行脚本进入菜单，可选择安装并初始化、启动、重启、停机、卸载、更新或启动管理器。
 
 ### 有 sudo，使用专用账户
 
-需要已安装 OpenSSH 服务端和 systemd，并将 [worldrelay-sudo.sh](https://github.com/EmptyDreams/WorldRelay/blob/master/server/worldrelay-sudo.sh) 和 [worldrelay-user.sh](https://github.com/EmptyDreams/WorldRelay/blob/master/server/worldrelay-user.sh) 放在同一目录。
+需要已安装 OpenSSH 服务端和 systemd。下载 [worldrelay-sudo.sh](https://github.com/EmptyDreams/WorldRelay/blob/master/server/worldrelay-sudo.sh) 后运行。
 
 ```bash
 sudo bash worldrelay-sudo.sh

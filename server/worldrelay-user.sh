@@ -2,8 +2,9 @@
 set -euo pipefail
 umask 077
 
+# 两个部署脚本都内置以下共用逻辑，修改时需同步。
+# 共用部署逻辑开始。
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-DEPLOY_DIR=$SCRIPT_DIR
 STAGE=
 INIT_DIR=
 
@@ -154,9 +155,6 @@ install_programs() {
     if [[ $RELEASE_EDITION == native ]]; then rm -f -- "$DEPLOY_DIR/worldrelay-server.jar"; fi
 }
 
-run_as_owner() { "$@"; }
-prepare_init_dir() { :; }
-
 initialize_deployment() {
     local config=$DEPLOY_DIR/server.properties mode=${1:-600} rrsync_path
     plain_file "$config"
@@ -214,6 +212,38 @@ require_runnable() {
     ! exists "$DEPLOY_DIR/.worldrelay-installing" || die '安装或更新未完成，请在菜单中重新选择该操作。'
     [[ -x $DEPLOY_DIR/worldrelay-server && -f $DEPLOY_DIR/server.properties ]] || die '请先完成安装。'
 }
+
+run_menu() {
+    local title=$1 handler=$2 choice action status
+    while :; do
+        printf '\n'
+        printf '%s\n' "$title" '1. 安装并初始化' '2. 启动' '3. 重启' '4. 停机' '5. 卸载' '6. 更新' '7. 启动管理器' '0. 退出'
+        prompt '选择操作 >' choice || return 0
+        case $choice in
+            0) return 0 ;;
+            1) action=install ;;
+            2) action=start ;;
+            3) action=restart ;;
+            4) action=stop ;;
+            5) action=uninstall ;;
+            6) action=update ;;
+            7) action=admin ;;
+            *) printf '%s\n' '无效选项，请重选。' >&2; continue ;;
+        esac
+        # 每次操作独立持锁和清理。子进程遇到错误即退出，菜单仍可继续使用。
+        set +e
+        (set -e; "$handler" "$action")
+        status=$?
+        set -e
+        if (( status != 0 )); then printf '操作未完成（退出码 %s）。\n' "$status" >&2; fi
+    done
+}
+# 共用部署逻辑结束。
+
+DEPLOY_DIR=$SCRIPT_DIR
+
+run_as_owner() { "$@"; }
+prepare_init_dir() { :; }
 
 # /proc 的 comm 可能含空格和括号，先切掉到最后一个右括号的前缀。
 process_start() {
@@ -301,32 +331,6 @@ user_uninstall() {
     fi
 }
 
-run_menu() {
-    local title=$1 handler=$2 choice action status
-    while :; do
-        printf '\n'
-        printf '%s\n' "$title" '1. 安装并初始化' '2. 启动' '3. 重启' '4. 停机' '5. 卸载' '6. 更新' '7. 启动管理器' '0. 退出'
-        prompt '选择操作 >' choice || return 0
-        case $choice in
-            0) return 0 ;;
-            1) action=install ;;
-            2) action=start ;;
-            3) action=restart ;;
-            4) action=stop ;;
-            5) action=uninstall ;;
-            6) action=update ;;
-            7) action=admin ;;
-            *) printf '%s\n' '无效选项，请重选。' >&2; continue ;;
-        esac
-        # 每次操作独立持锁和清理。子进程遇到错误即退出，菜单仍可继续使用。
-        set +e
-        (set -e; "$handler" "$action")
-        status=$?
-        set -e
-        if (( status != 0 )); then printf '操作未完成（退出码 %s）。\n' "$status" >&2; fi
-    done
-}
-
 user_operation() {
     local action=$1
     lock_directory "$SCRIPT_DIR"
@@ -371,4 +375,4 @@ user_main() {
     run_menu 'WorldRelay 普通账户部署' user_operation
 }
 
-if [[ ${BASH_SOURCE[0]} == "$0" ]]; then user_main "$@"; fi
+user_main "$@"
