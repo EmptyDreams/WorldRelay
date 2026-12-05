@@ -136,9 +136,10 @@ func (m model) overview() string {
 	heap, tunnel, tasks := obj(s, "heap"), obj(s, "tunnel"), obj(s, "tasks")
 	system := obj(s, "system")
 	cpu, memory, network := obj(system, "cpu"), obj(system, "memory"), obj(system, "network")
-	runtime := "Java " + text(s, "javaVersion") + " / JVM"
-	if flagValue(s, "nativeImage") {
-		runtime = "Java " + text(s, "javaVersion") + " / Native"
+	nativeImage := flagValue(s, "nativeImage")
+	runtime := "Native"
+	if !nativeImage {
+		runtime = "JVM " + text(s, "javaVersion")
 	}
 	run := []string{metric("服务版本", text(s, "version")), metric("运行环境", runtime), metric("运行时间", runtimeText(integer(s, "uptimeMillis"))), metric("启动时间", localTime(text(s, "startedAt")))}
 	connections := []string{metric("世界", "总计 "+text(s, "worlds")+" · 有房主 "+text(s, "ownedWorlds")), metric("用户", "总计 "+text(s, "users")+" · 在线 "+text(s, "onlineUsers")), metric("隧道模式", strings.ToUpper(text(tunnel, "mode"))), metric("隧道连接", text(tunnel, "connections"))}
@@ -165,7 +166,7 @@ func (m model) overview() string {
 		systemUsed = byteSize(max(0, integer(memory, "totalBytes")-integer(memory, "availableBytes"))) + " / " + sizeValue(memory, "totalBytes")
 	}
 	ram := []string{metric("系统已用", systemUsed), metric("进程常驻", sizeValue(memory, "processRssBytes")), metric("堆已使用", sizeRange(heap, "usedBytes", "maxBytes")), metric("堆已分配", sizeValue(heap, "committedBytes"))}
-	if flagValue(s, "nativeImage") {
+	if nativeImage {
 		ram[2] = metric("堆已使用", sizeValue(heap, "usedBytes"))
 		ram[3] = metric("堆上限", sizeValue(heap, "maxBytes"))
 	}

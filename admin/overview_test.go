@@ -24,7 +24,7 @@ func TestResourceBarsAndResponsiveOverview(t *testing.T) {
 	}
 	m := newModel(newClient(1, time.Second), journal{t.TempDir()}, 0)
 	m.status = object{
-		"version": "fixture", "nativeImage": true,
+		"version": "fixture", "nativeImage": true, "javaVersion": "21.0.13",
 		"heap": object{"usedBytes": json.Number("33554432"), "committedBytes": nil, "maxBytes": json.Number("536870912")},
 		"system": object{
 			"cpu":    object{"systemUsagePermille": json.Number("600"), "processUsagePermille": json.Number("200")},
@@ -55,12 +55,19 @@ func TestResourceBarsAndResponsiveOverview(t *testing.T) {
 	for _, width := range []int{120, 100, 60} {
 		m.Update(tea.WindowSizeMsg{Width: width, Height: 30})
 		view := ansi.Strip(m.overview())
+		if !strings.Contains(view, "Native") || strings.Contains(view, "21.0.13") || strings.Contains(view, "JVM") {
+			t.Fatal("Native 运行环境应只显示 Native")
+		}
 		if !strings.Contains(view, "堆上限") || !strings.Contains(view, "512.0 MiB") || !strings.Contains(view, "32.0 MiB") {
 			t.Fatal("Native 堆用量与上限没有完整显示")
 		}
 		if strings.Contains(view, "█") != (width == 120) {
 			t.Fatal("进度条未随三列布局切换")
 		}
+	}
+	m.status["nativeImage"] = false
+	if !strings.Contains(ansi.Strip(m.overview()), "JVM 21.0.13") {
+		t.Fatal("JAR 运行环境应以 JVM <版本号> 格式显示")
 	}
 }
 
