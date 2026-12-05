@@ -6,13 +6,16 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import struct
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from training_tunnel import CLOSE, DATA, ERROR, HELLO, OPEN, PING, PONG, READY, REGISTERED, Tunnel
@@ -39,6 +42,35 @@ def manifest_bytes(world):
         result += struct.pack(">H", len(name)) + name
         result += struct.pack(">?QH", directory, len(data), len(digest)) + digest
     return bytes(result)
+
+
+def write_snapshot(payload, world_id, revision):
+    world = payload / "world"
+    files = {
+        "level.dat": f"synthetic-training-level-{revision}".encode(),
+        "data/地图.dat": bytes(range(256)) * (1024 + revision),
+        "region/r.0.0.mca": bytes(range(255, -1, -1)) * 2048,
+        "DIM-1/region/r.0.0.mca": b"nether" * 4096,
+        "dimensions/training/moon/data/state.dat": b"mod-persistent-data" * 1024,
+        "serverconfig/training.toml": b"enabled=true\n",
+        f"playerdata/{world_id}.dat": b"player-inventory-and-attached-data",
+        "advancements/progress.json": b'{"training":{"done":true}}',
+        "zero.bin": b"",
+    }
+    for region in range(1, 5):
+        files[f"region/r.{region}.0.mca"] = bytes([region]) * (1024 * 1024)
+    for index in range(24):
+        files[f"dimensions/training/moon/poi/p.{index}.dat"] = f"fixture-{index}\n".encode()
+    if revision == 1:
+        files["deleted-next-version.txt"] = b"delete this in the next snapshot"
+    for name, data in files.items():
+        target = world / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    (world / "empty-directory").mkdir()
+    manifest = manifest_bytes(world)
+    (payload / "manifest.bin").write_bytes(manifest)
+    return hashlib.sha256(manifest).hexdigest()
 
 
 class Workload:
@@ -115,88 +147,114 @@ class Workload:
     def worlds(self):
         return {world["worldId"]: world for world in self.call("worlds")["worlds"]}
 
-    def transfer(self, owner, user, base, *, upload):
-        command = dict(owner, baseVersion=base, uploadId=self.uid())
-        ticket = self.action("upload" if upload else "download", command, user=user, poll=True)
+    def transfer_ticket(self, action, command, user):
+        ticket = self.action(action, command, user=user, poll=True)
         require(ticket["privateKey"].startswith("-----BEGIN OPENSSH PRIVATE KEY-----"), "Missing temporary SSH key")
+        return ticket
+
+    def staged_payload(self, command, user, kind):
         username_hash = hashlib.sha256(user.encode()).hexdigest()
-        path = self.root / "data/transfers/.sessions" / username_hash / owner["worldId"] / str(owner["epoch"])
-        path = path / (("upload-" if upload else "download-") + command["uploadId"]) / "payload"
+        path = self.root / "data/transfers/.sessions" / username_hash / command["worldId"] / str(command["epoch"])
+        path = path / f"{kind}-{command['uploadId']}" / "payload"
         require(path.resolve().is_relative_to(self.root), "Transfer fixture escaped training directory")
         if os.name == "nt":
             path = Path("\\\\?\\" + str(path))
         require(path.is_dir(), "Transfer preparation did not create payload")
-        return command, ticket, path
+        return path
 
-    def download(self, owner, user, base):
-        command, ticket, payload = self.transfer(owner, user, base, upload=False)
+    def download(self, owner, user, base, *, ssh=None, destination=None):
+        command = dict(owner, baseVersion=base, uploadId=self.uid())
+        ticket = self.transfer_ticket("download", command, user)
+        if ssh is None:
+            payload = self.staged_payload(command, user, "download")
+        else:
+            payload = destination
+            ssh.transfer(ticket, payload, upload=False)
         manifest = (payload / "manifest.bin").read_bytes()
         require(hashlib.sha256(manifest).hexdigest() == ticket["manifestHash"], "Download manifest hash differs")
         require(manifest_bytes(payload / "world") == manifest, "Download files differ from authoritative manifest")
         self.action("close-download", command, user=user)
         self.action("close-download", command, user=user)
+        return ticket["manifestHash"]
 
-    def commit(self, owner, user, base, revision, *, corrupt=False):
-        self.action("stop", dict(owner, stage="BEGIN"), user=user)
-        self.action("stop", dict(owner, stage="UPLOAD_COMPLETE", baseVersion=base), user=user)
-        command, original_ticket, payload = self.transfer(owner, user, base, upload=True)
-        world = payload / "world"
-        files = {
-            "level.dat": f"synthetic-training-level-{revision}".encode(),
-            "data/地图.dat": bytes(range(256)) * (1024 + revision),
-            "region/r.0.0.mca": bytes(range(255, -1, -1)) * 2048,
-            "DIM-1/region/r.0.0.mca": b"nether" * 4096,
-            "dimensions/training/moon/data/state.dat": b"mod-persistent-data" * 1024,
-            "serverconfig/training.toml": b"enabled=true\n",
-            "playerdata/" + self.uid() + ".dat": b"player-inventory-and-attached-data",
-            "advancements/progress.json": b'{"training":{"done":true}}',
-            "zero.bin": b"",
-        }
-        for name, data in files.items():
-            target = world / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-        (world / "empty-directory").mkdir(exist_ok=True)
-        obsolete = world / "deleted-next-version.txt"
-        if revision == 1:
-            obsolete.write_bytes(b"delete this in the next snapshot")
+    def prepare_commit(self, owner, user, base, revision, *, checkpoint=False, corrupt=False, ssh=None, incomplete=False):
+        command = dict(owner, baseVersion=base, uploadId=self.uid())
+        with tempfile.TemporaryDirectory(dir=self.root, prefix="client-") as temporary:
+            client_payload = Path(temporary)
+            command["manifestHash"] = write_snapshot(client_payload, owner["worldId"], revision)
+            status = self.action("checkpoint-status" if checkpoint else "commit-status", command, user=user)
+            require(status["version"] is None, "Uncommitted upload has a receipt")
+            if not checkpoint:
+                self.action("stop", dict(owner, stage="BEGIN"), user=user)
+            if incomplete:
+                (client_payload / "world/level.dat").write_bytes(b"interrupted-upload")
+            ticket = self.stage_upload(command, user, client_payload, checkpoint=checkpoint, ssh=ssh)
+            if corrupt:
+                self.reject_bad_uploads(owner, user, command, ticket)
+        return command
+
+    def stage_upload(self, command, user, client_payload, *, checkpoint=False, ssh=None):
+        request = {key: value for key, value in command.items() if key != "manifestHash"}
+        ticket = self.transfer_ticket("checkpoint-upload" if checkpoint else "upload", request, user)
+        if ssh is not None:
+            ssh.transfer(ticket, client_payload, upload=True)
         else:
-            obsolete.unlink(missing_ok=True)
-        manifest = manifest_bytes(world)
-        (payload / "manifest.bin").write_bytes(manifest)
-        command["manifestHash"] = hashlib.sha256(manifest).hexdigest()
-        require(self.action("commit-status", command, user=user)["version"] is None, "Uncommitted upload has a receipt")
-        if corrupt:
-            self.call("users/disable", {"username": user}, admin=True)
-            self.action("heartbeat", owner, user=user, expected=401)
-            detail = self.action("detail", {"worldId": owner["worldId"]}, admin=True)
-            require(detail["world"]["epoch"] == owner["epoch"], "Disabling user changed ownership")
-            self.call("users/enable", {"username": user}, admin=True)
-            renewed = self.action("upload", {key: value for key, value in command.items() if key != "manifestHash"}, user=user, poll=True)
-            require(renewed["privateKey"] != original_ticket["privateKey"], "Disabled transfer authorization was reused")
-            self.action("commit", dict(command, manifestHash="0" * 64), user=user, expected=503, poll=True)
-            malformed = b"invalid-manifest-format"
-            (payload / "manifest.bin").write_bytes(malformed)
-            self.action("commit", dict(command, manifestHash=hashlib.sha256(malformed).hexdigest()),
-                        user=user, expected=503, poll=True)
-            (payload / "manifest.bin").write_bytes(manifest)
-            (world / "level.dat").write_bytes(b"corrupted-after-manifest")
-            self.action("commit", command, user=user, expected=503, poll=True, code="SNAPSHOT_TRANSFER_FAILED")
-            require(self.action("heartbeat", owner, user=user)["phase"] == "COMMITTING", "Failed upload released ownership")
-            self.action("acquire", {"worldId": owner["worldId"], "deviceId": self.uid(), "requestId": self.uid()},
-                        user="Guest", expected=409)
-            (world / "level.dat").write_bytes(files["level.dat"])
-            extra = world / "unlisted.bin"
-            extra.write_bytes(b"not-in-the-manifest")
-            self.action("commit", command, user=user, expected=503, poll=True)
-            extra.unlink()
-        result = self.action("commit", command, user=user, poll=True)
+            payload = self.staged_payload(command, user, "upload-checkpoint" if checkpoint else "upload")
+            # 在服务端铺底的快照上覆盖更新，并同步本版本删除的夹具。
+            obsolete = "world/deleted-next-version.txt"
+            if not (client_payload / obsolete).exists():
+                (payload / obsolete).unlink(missing_ok=True)
+            shutil.copytree(client_payload, payload, dirs_exist_ok=True)
+        return ticket
+
+    def reject_bad_uploads(self, owner, user, command, original_ticket):
+        payload = self.staged_payload(command, user, "upload")
+        manifest_file = payload / "manifest.bin"
+        manifest = manifest_file.read_bytes()
+        world = payload / "world"
+        level = world / "level.dat"
+        contents = level.read_bytes()
+        self.call("users/disable", {"username": user}, admin=True)
+        self.action("heartbeat", owner, user=user, expected=401)
+        detail = self.action("detail", {"worldId": owner["worldId"]}, admin=True)
+        require(detail["world"]["epoch"] == owner["epoch"], "Disabling user changed ownership")
+        self.call("users/enable", {"username": user}, admin=True)
+        renewed = self.transfer_ticket("upload", {key: value for key, value in command.items() if key != "manifestHash"}, user)
+        require(renewed["privateKey"] != original_ticket["privateKey"], "Disabled transfer authorization was reused")
+        self.action("commit", dict(command, manifestHash="0" * 64), user=user, expected=503, poll=True)
+        malformed = b"invalid-manifest-format"
+        manifest_file.write_bytes(malformed)
+        self.action("commit", dict(command, manifestHash=hashlib.sha256(malformed).hexdigest()),
+                    user=user, expected=503, poll=True)
+        manifest_file.write_bytes(manifest)
+        level.write_bytes(b"corrupted-after-manifest")
+        self.action("commit", command, user=user, expected=503, poll=True, code="SNAPSHOT_TRANSFER_FAILED")
+        require(self.action("heartbeat", owner, user=user)["phase"] == "COMMITTING", "Failed upload released ownership")
+        self.action("acquire", {"worldId": owner["worldId"], "deviceId": self.uid(), "requestId": self.uid()},
+                    user="Guest", expected=409)
+        level.write_bytes(contents)
+        extra = world / "unlisted.bin"
+        extra.write_bytes(b"not-in-the-manifest")
+        self.action("commit", command, user=user, expected=503, poll=True)
+        extra.unlink()
+
+    def publish(self, command, user, *, checkpoint=False):
+        action = "checkpoint-commit" if checkpoint else "commit"
+        status = "checkpoint-status" if checkpoint else "commit-status"
+        result = self.action(action, command, user=user, poll=True)
+        base = command["baseVersion"]
         version = 1 if base is None else base + 1
         require(result["version"] == version, "Commit did not publish the next version")
-        require(self.action("commit", command, user=user, poll=True) == result, "Commit retry differs")
-        require(self.action("commit-status", command, user=user)["version"] == version, "Commit receipt missing")
-        self.action("commit-status", dict(command, manifestHash="0" * 64), user=user, expected=409)
-        require(self.worlds()[owner["worldId"]]["status"] == "FREE", "Successful commit did not release ownership")
+        require(self.action(action, command, user=user, poll=True) == result, "Commit retry differs")
+        require(self.action(status, command, user=user)["version"] == version, "Commit receipt missing")
+        self.action(status, dict(command, manifestHash="0" * 64), user=user, expected=409)
+        phase = "RUNNING" if checkpoint else "FREE"
+        require(self.worlds()[command["worldId"]]["status"] == phase, f"Expected {phase} after publication")
+        return version
+
+    def commit(self, owner, user, base, revision, *, checkpoint=False, corrupt=False, ssh=None):
+        command = self.prepare_commit(owner, user, base, revision, checkpoint=checkpoint, corrupt=corrupt, ssh=ssh)
+        self.publish(command, user, checkpoint=checkpoint)
         return command
 
     def abandon(self, world):
@@ -207,8 +265,8 @@ class Workload:
         require(self.action("abandon", confirmed, admin=True) == result, "Abandonment retry differs")
         return result
 
-    def tunnel_flow(self, owner, user, base):
-        # 验证真实隧道登记、票据一次性、双向字节顺序、心跳及主动关闭，不启动 Minecraft。
+    @contextmanager
+    def host_tunnel(self, owner, user, base):
         self.action("ready", dict(owner, stage="SAVE_SYNCED", baseVersion=base), user=user)
         grant = self.action("tunnel-ticket", dict(owner, role="host"), user=user)
         with Tunnel(self.mode, self.port, grant) as control:
@@ -218,46 +276,86 @@ class Workload:
             require(self.action("ready", ready, user=user)["phase"] == "RUNNING", "Host was not published")
             self.action("ready", ready, user=user)
             require(self.worlds()[owner["worldId"]]["endpoint"]["address"] == owner["worldId"] + ".localhost", "Virtual hostname differs")
+            yield control, grant
+
+    @contextmanager
+    def join_tunnel(self, control, host_grant, world, username, consent):
+        ticket = self.action("tunnel-ticket", {"worldId": world, "role": "join", "allowNewPlayer": consent}, user=username)
+        with Tunnel(self.mode, self.port, ticket) as guest, Tunnel(self.mode, self.port, host_grant) as attached:
+            guest.send(HELLO, "1\n" + ticket["ticket"])
+            token, registered_user, allowed = control.receive(OPEN).decode().split("\n")
+            require(registered_user == username and allowed == str(int(consent)), "Guest identity or consent changed")
+            attached.send(HELLO, "1\n" + token)
+            attached.receive(READY)
+            guest.receive(READY)
+            yield guest, attached
+
+    def forward(self, peers):
+        def send_samples(source, samples):
+            for sample in samples:
+                source.send(DATA, sample)
+
+        def receive_samples(destination, samples):
+            for sample in samples:
+                require(destination.receive(DATA) == sample, "Tunnel bytes changed, reordered or crossed streams")
+            return sum(map(len, samples))
+
+        with ThreadPoolExecutor(max_workers=2 * len(peers)) as jobs:
+            for direction in (0, 1):
+                sending, receiving = [], []
+                for index, pair in enumerate(peers):
+                    pattern = bytes([direction * len(peers) + index]) * 65536
+                    samples = [b"", b"x", pattern[:125], pattern[:126], pattern[:4096], pattern[:-1]] + [pattern] * 16
+                    sending.append(jobs.submit(send_samples, pair[direction], samples))
+                    receiving.append(jobs.submit(receive_samples, pair[1 - direction], samples))
+                self.forwarded += sum(job.result(timeout=25) for job in receiving)
+                for job in sending:
+                    job.result(timeout=25)
+
+    @contextmanager
+    def tunnel_flow(self, owner, user, base, *, steady=False, verify=False):
+        with self.host_tunnel(owner, user, base) as (control, grant), ExitStack() as connections:
             if self.mode == "wss":
                 control.websocket_frame(b"training-control-ping", opcode=9)
             control.send(PING)
             require(control.receive(PONG) == b"", "Invalid tunnel pong")
-            with Tunnel(self.mode, self.port, grant) as replay:
-                replay.send(HELLO, "1\n" + grant["ticket"])
-                require(replay.receive(ERROR) == b"TUNNEL_REJECTED", "Replayed ticket was accepted")
-            with Tunnel(self.mode, self.port, grant) as invalid:
-                invalid.send(HELLO, "invalid-hello")
-                invalid.receive(ERROR)
+            if verify:
+                for hello in ("1\n" + grant["ticket"], "invalid-hello"):
+                    with Tunnel(self.mode, self.port, grant) as rejected:
+                        rejected.send(HELLO, hello)
+                        require(rejected.receive(ERROR) == b"TUNNEL_REJECTED", "Invalid tunnel registration was accepted")
             guest_user = "Guest" if user == "Host" else "Host"
-            for consent in (False, True):
-                ticket = self.action("tunnel-ticket", {"worldId": owner["worldId"], "role": "join", "allowNewPlayer": consent}, user=guest_user)
-                with Tunnel(self.mode, self.port, ticket) as guest:
-                    guest.send(HELLO, "1\n" + ticket["ticket"])
-                    token, username, allowed = control.receive(OPEN).decode().split("\n")
-                    require(username == guest_user and allowed == str(int(consent)), "Guest identity or consent changed")
-                    with Tunnel(self.mode, self.port, grant) as attached:
-                        attached.send(HELLO, "1\n" + token)
-                        attached.receive(READY)
-                        guest.receive(READY)
-                        samples = [b"", b"x", bytes(range(125)), bytes(range(126)), bytes(range(256)) * 16]
-                        samples += [bytes(range(256)) * 255 + bytes(range(255)), bytes(range(256)) * 256]
-                        samples += [bytes(range(256)) * 256] * 32
-                        with ThreadPoolExecutor(max_workers=1) as jobs:
-                            for source, destination in ((guest, attached), (attached, guest)):
-                                def send_all():
-                                    for sample in samples:
-                                        source.send(DATA, sample)
-                                sending = jobs.submit(send_all)
-                                for sample in samples:
-                                    require(destination.receive(DATA) == sample, "Tunnel bytes changed or reordered")
-                                    self.forwarded += len(sample)
-                                sending.result(timeout=15)
-                        self.action("heartbeat", dict(owner, playerCount=2), user=user)
-                        guest.send(CLOSE)
-                        attached.receive(CLOSE)
+            guests = (guest_user, "VisitorOne", "VisitorTwo") if steady else (guest_user,)
+            peers = [connections.enter_context(self.join_tunnel(control, grant, owner["worldId"], guest, index % 2 == 1))
+                     for index, guest in enumerate(guests)]
+            self.forward(peers)
+            if steady:
+                self.steady_host(owner, user, len(peers))
+            yield getattr(control, "certificate", None)
+            for guest, attached in peers:
+                probe = b"after-host-operation"
+                guest.send(DATA, probe)
+                require(attached.receive(DATA) == probe, "Established guest stopped receiving data")
+                self.forwarded += len(probe)
+                guest.send(CLOSE)
+                attached.receive(CLOSE)
             self.action("heartbeat", dict(owner, playerCount=0), user=user)
-        self.mark(self.mode + ": tunnel forwarding, ticket rejection and close")
-        return getattr(control, "certificate", None)
+        self.mark(self.mode + ": tunnel registration, forwarding and close")
+
+    def steady_host(self, owner, user, player_count):
+        policy = self.action("operators", dict(owner, appliedRevision=-1), user=user)
+        require(not policy["unchanged"] and "operators" in policy, "Initial operator policy was not sent")
+        revision = policy["revision"]
+        for index in range(128):
+            if index % 8 == 0:
+                self.call("ping", expected=204)
+            world = self.worlds()[owner["worldId"]]
+            require(world["status"] == "RUNNING" and world["endpoint"], "Hosted world is not joinable")
+            heartbeat = self.action("heartbeat", dict(owner, playerCount=player_count), user=user)
+            require(heartbeat["phase"] == "RUNNING", "Heartbeat did not see a running world")
+            policy = self.action("operators", dict(owner, appliedRevision=revision), user=user)
+            require(policy["revision"] == revision and policy["unchanged"], "Operator refresh did not reuse the known revision")
+        self.mark(self.mode + ": running host heartbeat and operator refresh with connected guests")
 
     def protocol_errors(self):
         # 验证身份、HTTP 路由、JSON、体积限制和管理接口隔离的常见拒绝路径。
@@ -309,8 +407,9 @@ class Workload:
         self.action("detail", {"worldId": world}, admin=True, expected=404)
         self.mark(self.mode + ": management queries, user status, rename and confirmed deletion")
 
-    def scenario(self):
-        self.protocol_errors()
+    def scenario(self, *, verify):
+        if verify:
+            self.protocol_errors()
         name = self.mode + " PGO 世界"
         world = self.create(name)
         self.call("worlds", {"name": name}, admin=True, expected=409)
@@ -336,22 +435,30 @@ class Workload:
         self.action("ready", dict(owner, stage="SAVE_SYNCED", baseVersion=123), expected=409)
         self.action("download", dict(owner, baseVersion=None, uploadId=self.uid()), expected=409, poll=True, code="NO_SNAPSHOT")
         self.action("tunnel-ticket", {"worldId": world, "role": "join", "allowNewPlayer": False}, user="Guest", expected=409)
-        self.tunnel_flow(owner, "Host", None)
-        self.action("ready", dict(owner, stage="RESUME", baseVersion=None))
-        self.commit(owner, "Host", None, 1, corrupt=True)
+        with self.tunnel_flow(owner, "Host", None, steady=True, verify=verify):
+            endpoint = self.worlds()[world]["endpoint"]
+            self.commit(owner, "Host", None, 1, checkpoint=True)
+            heartbeat = self.action("heartbeat", owner)
+            require(heartbeat["phase"] == "RUNNING" and heartbeat["baseVersion"] == 1 and heartbeat["epoch"] == owner["epoch"],
+                    "Checkpoint did not advance the base under the same running ownership")
+            require(self.worlds()[world]["endpoint"] == endpoint, "Checkpoint changed the published endpoint")
+        self.mark(self.mode + ": live checkpoint under the active hosting term")
+        self.commit(owner, "Host", 1, 2, corrupt=verify)
         self.action("acquire", acquisition, expected=409)
-        self.mark(self.mode + ": empty world, idempotent acquire, failed upload retry and first commit")
+        self.mark(self.mode + ": empty world, idempotent acquire and stopped upload")
 
         owner2, view, _ = self.acquire(world, "Guest")
-        require(view["hasSave"] and view["baseVersion"] == 1, "Next owner did not receive authoritative version")
-        self.download(owner2, "Guest", 1)
-        self.action("upload", dict(owner2, baseVersion=1, uploadId=self.uid()), user="Guest", expected=409)
-        self.commit(owner2, "Guest", 1, 2)
-        preview = self.action("restore-preview", {"worldId": world, "backupVersion": 1}, admin=True)
+        require(view["hasSave"] and view["baseVersion"] == 2, "Next owner did not receive authoritative version")
+        self.download(owner2, "Guest", 2)
+        self.action("upload", dict(owner2, baseVersion=2, uploadId=self.uid()), user="Guest", expected=409)
+        with self.tunnel_flow(owner2, "Guest", 2, steady=True):
+            pass
+        self.commit(owner2, "Guest", 2, 3)
+        preview = self.action("restore-preview", {"worldId": world, "backupVersion": 2}, admin=True)
         self.action("restore", preview, admin=True, expected=400, code="RESTORE_CONFIRMATION_REQUIRED")
         restore = dict(preview, confirm=True)
         restored = self.action("restore", restore, admin=True, poll=True)
-        require(restored["version"] == 3, "Restore did not publish a new version")
+        require(restored["version"] == 4, "Restore did not publish a new version")
         require(self.action("restore", restore, admin=True, poll=True) == restored, "Restore retry differs")
         self.action("restore-preview", {"worldId": world, "backupVersion": 999}, admin=True, expected=404)
         self.mark(self.mode + ": download, second host commit, backup restore and retries")
@@ -359,7 +466,7 @@ class Workload:
         old, _, _ = self.acquire(world)
         self.abandon(world)
         self.action("heartbeat", old, expected=409)
-        reuse = {"worldId": world, "deviceId": old["deviceId"], "sourceEpoch": old["epoch"], "baseVersion": 3}
+        reuse = {"worldId": world, "deviceId": old["deviceId"], "sourceEpoch": old["epoch"], "baseVersion": 4}
         require(self.action("check-local-reuse", reuse)["allowed"], "Immediate local reuse should be eligible")
         reused, _, _ = self.acquire(world, extra={key: value for key, value in reuse.items() if key != "worldId"})
         self.action("cancel-creation", reused, expected=409)
@@ -371,10 +478,10 @@ class Workload:
         require(not self.action("check-local-reuse", reuse)["allowed"], "Intervening host allowed stale local reuse")
         self.action("acquire", dict(reuse, requestId=self.uid()), expected=409, code="LOCAL_REUSE_NOT_ALLOWED")
         final_owner, _, _ = self.acquire(world)
-        self.download(final_owner, "Host", 3)
-        receipt = self.commit(final_owner, "Host", 3, 4)
+        self.download(final_owner, "Host", 4)
+        receipt = self.commit(final_owner, "Host", 4, 5)
         backups = self.action("backups", {"worldId": world}, admin=True)
-        require(backups["currentVersion"] == 4, "Backup list lost current authority")
+        require(backups["currentVersion"] == 5, "Backup list lost current authority")
         history = self.action("history", {"worldId": world}, admin=True)
         require({"COMMIT", "RESTORE", "ABANDON"}.issubset({item["type"] for item in history["events"]}), "Management history omitted events")
         page = self.action("history", {"worldId": world, "limit": 1}, admin=True)
@@ -400,21 +507,17 @@ class Workload:
             (fixture / "orphan.bin").write_bytes(b"isolated training fixture")
             if "expired" in name:
                 os.utime(fixture, (0, 0))
-        # 固定重复正常请求，提高业务热路径的权重，不让少量故障分支主导 profile。
-        for index in range(128):
-            self.call("ping", expected=204)
-            self.call("worlds", user="Guest")
-            self.action("heartbeat", dict(pending, playerCount=index % 4))
         return receipt, pending
 
     def recover(self, receipt, pending):
         # 验证重启后的回执和未提交任期仍存在，其他用户不能自动接管。
-        require(self.action("commit-status", receipt)["version"] == 4, "Receipt lost after restart")
+        published_version = receipt["baseVersion"] + 1
+        require(self.action("commit-status", receipt)["version"] == published_version, "Receipt lost after restart")
         deadline = time.monotonic() + 15
         expired = self.root / "data/worlds" / receipt["worldId"] / ".candidate-expired-pgo"
         while True:
             backups = self.action("backups", {"worldId": receipt["worldId"]}, admin=True)
-            if {entry["version"] for entry in backups["backups"]} == {3, 4} and not expired.exists():
+            if {entry["version"] for entry in backups["backups"]} == {published_version - 1, published_version} and not expired.exists():
                 break
             require(time.monotonic() < deadline, "Retention did not remove old backups or expired temporary fixture")
             time.sleep(0.05)
@@ -423,16 +526,76 @@ class Workload:
         require(self.worlds()[pending["worldId"]]["status"] == "RECOVERY_REQUIRED", "Restart did not retain pending ownership")
         self.action("acquire", {"worldId": pending["worldId"], "deviceId": self.uid(), "requestId": self.uid()}, user="Guest", expected=409)
         self.action("ready", dict(pending, stage="RESUME", baseVersion=None))
-        certificate = self.tunnel_flow(pending, "Host", None)
+        with self.tunnel_flow(pending, "Host", None) as certificate:
+            pass
         self.commit(pending, "Host", None, 1)
         self.mark(self.mode + ": restart ownership recovery and persistent receipts")
         return certificate
+
+    def prepare_interrupted_handover(self, ssh):
+        world = self.create("Release acceptance handover")
+        owner, _, _ = self.acquire(world)
+        with self.host_tunnel(owner, "Host", None):
+            pass
+        # 轮询隧道关闭后的状态，不能把恢复路径当成正常停止。
+        deadline = time.monotonic() + 15
+        while self.worlds()[world]["status"] != "RECOVERY_REQUIRED":
+            require(time.monotonic() < deadline, "Disconnected host remained joinable")
+            time.sleep(0.05)
+        self.action("tunnel-ticket", {"worldId": world, "role": "join", "allowNewPlayer": False}, user="Guest", expected=409)
+        self.action("acquire", {"worldId": world, "deviceId": self.uid(), "requestId": self.uid()}, user="Guest", expected=409)
+        with self.tunnel_flow(owner, "Host", None):
+            require(self.action("heartbeat", owner)["epoch"] == owner["epoch"], "Tunnel reconnection changed ownership")
+        self.mark(self.mode + ": host tunnel disconnect and re-publication in the same epoch")
+
+        first = self.commit(owner, "Host", None, 1, ssh=ssh)
+        next_owner, view, _ = self.acquire(world, "Guest")
+        require(view["baseVersion"] == 1, "Handover did not load the first owner's save")
+        with tempfile.TemporaryDirectory(dir=self.root, prefix="client-") as temporary:
+            downloaded = self.download(next_owner, "Guest", 1, ssh=ssh, destination=Path(temporary))
+            require(downloaded == first["manifestHash"], "Downloaded a different authoritative snapshot")
+        with self.host_tunnel(next_owner, "Guest", 1):
+            pass
+        partial = self.prepare_commit(next_owner, "Guest", 1, 2, ssh=ssh, incomplete=True)
+        require(self.action("heartbeat", next_owner, user="Guest")["phase"] == "COMMITTING", "Partial upload was not staged")
+        return partial
+
+    def finish_interrupted_handover(self, command, ssh):
+        world = command["worldId"]
+        require(self.worlds()[world]["status"] == "RECOVERY_REQUIRED", "Unfinished upload became available after abrupt shutdown")
+        self.action("acquire", {"worldId": world, "deviceId": self.uid(), "requestId": self.uid()}, expected=409)
+        owner = {key: command[key] for key in ("worldId", "deviceId", "sessionId", "epoch")}
+        self.action("ready", dict(owner, stage="RESUME", baseVersion=1), user="Guest", expected=409)
+        require(self.action("commit-status", command, user="Guest")["version"] is None, "Partial upload had a commit receipt")
+        self.action("commit", command, user="Guest", expected=503, poll=True, code="SNAPSHOT_TRANSFER_FAILED")
+        backups = self.action("backups", {"worldId": world}, admin=True)
+        require(backups["currentVersion"] == 1, "Incomplete snapshot replaced the authoritative save")
+        with tempfile.TemporaryDirectory(dir=self.root, prefix="client-") as temporary:
+            payload = Path(temporary)
+            digest = write_snapshot(payload, world, 2)
+            require(digest == command["manifestHash"], "Upload retry changed the original manifest")
+            self.stage_upload(command, "Guest", payload, ssh=ssh)
+        self.publish(command, "Guest")
+        returned, view, _ = self.acquire(world)
+        require(view["baseVersion"] == 2 and returned["epoch"] > command["epoch"], "Next tenure did not start from the recovered save")
+        with tempfile.TemporaryDirectory(dir=self.root, prefix="client-") as temporary:
+            destination = Path(temporary)
+            if ssh is not None:
+                # 用旧客户端副本铺底，经 rsync 验证增量覆盖和删除均生效。
+                write_snapshot(destination, world, 1)
+            downloaded = self.download(returned, "Host", 2, ssh=ssh, destination=destination)
+            require(downloaded == command["manifestHash"], "Recovered upload did not reach the next owner")
+        self.abandon(world)
+        transport = " via SSH/rsync" if ssh is not None else ""
+        self.mark(self.mode + ": staged upload recovered after process kill; A-B-A handover" + transport)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", required=True, type=Path)
-    parser.add_argument("--collect-profiles", action="store_true")
+    run_mode = parser.add_mutually_exclusive_group()
+    run_mode.add_argument("--collect-profiles", action="store_true")
+    run_mode.add_argument("--real-rsync", action="store_true", help="Run the release handover through a local OpenSSH/rrsync fixture")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -440,25 +603,40 @@ def main():
         parser.error("Expected executable after --")
     command[0] = str(Path(command[0]).resolve())
     root = args.work_dir.resolve()
-    root.mkdir(parents=True, exist_ok=False)
-    (root / "profiles").mkdir()
+    root.mkdir(parents=True, mode=0o700, exist_ok=False)
+    if args.collect_profiles:
+        (root / "profiles").mkdir()
     (root / "data").mkdir()
-    # 公钥仅作为 API 端点描述的合成夹具；训练不启动 SSH 服务，不上传任何私钥到 Actions 产物。
-    key = b"ssh-ed25519"
-    public = struct.pack(">I", len(key)) + key + struct.pack(">I", 32) + hashlib.sha256(b"training-host").digest()
-    (root / "data/host.pub").write_text("ssh-ed25519 " + base64.b64encode(public).decode() + "\n", encoding="ascii")
-    properties = {"ssh.host-public-key-file": "data/host.pub", "retention.recent-versions": 2,
-                  "retention.daily-backup-days": 0, "retention.minimum-free-bytes": 0}
+    properties = {"retention.recent-versions": 2, "retention.daily-backup-days": 0, "retention.minimum-free-bytes": 0}
+    with ExitStack() as fixtures:
+        ssh = None
+        if args.real_rsync:
+            from acceptance_ssh import running_ssh
+            ssh = fixtures.enter_context(running_ssh(root))
+            properties.update(ssh.properties)
+        else:
+            # 采样只需签发传输票据的合成主机公钥。
+            key = b"ssh-ed25519"
+            public = struct.pack(">I", len(key)) + key + struct.pack(">I", 32) + hashlib.sha256(b"training-host").digest()
+            (root / "data/host.pub").write_text("ssh-ed25519 " + base64.b64encode(public).decode() + "\n", encoding="ascii")
+            properties["ssh.host-public-key-file"] = "data/host.pub"
+        run_workload(command, root, properties, args.collect_profiles, ssh)
+
+
+def run_workload(command, root, properties, collect_profiles, ssh):
     workload = Workload(root)
-    receipt = pending = certificate = None
+    receipt = pending = certificate = interrupted = None
     for attempt, mode in enumerate(("wss", "tcp", "tcp"), 1):
-        profile = root / "profiles" / f"{attempt}-{mode}.iprof" if args.collect_profiles else None
-        with smoke.running_server(command, root, mode, attempt, properties=properties, profile=profile) as ports:
+        profile = root / "profiles" / f"{attempt}-{mode}.iprof" if collect_profiles else None
+        crash = attempt == 2 and not collect_profiles
+        with smoke.running_server(command, root, mode, attempt, properties=properties, profile=profile, crash=crash) as ports:
             workload.api, workload.admin, workload.port = ports
             workload.mode = mode
             if attempt == 1:
                 workload.register("Host")
                 workload.register("Guest")
+                workload.register("VisitorOne")
+                workload.register("VisitorTwo")
                 old_auth = workload.users["Guest"]
                 workload.call("register", {"username": "Guest"}, admin=True, expected=409)
                 workload.register("Guest", overwrite=True)
@@ -472,12 +650,17 @@ def main():
                     require(certificate == reloaded, "TCP TLS certificate changed after restart")
                 certificate = reloaded
             if attempt < 3:
-                receipt, pending = workload.scenario()
+                receipt, pending = workload.scenario(verify=not collect_profiles)
             else:
+                if interrupted is not None:
+                    workload.finish_interrupted_handover(interrupted, ssh)
                 for _ in range(128):
                     workload.call("worlds")
+            if crash:
+                interrupted = workload.prepare_interrupted_handover(ssh)
     summary = {"scenarios": workload.scenarios, "requests": workload.requests,
-               "forwardedBytes": workload.forwarded, "profilesCollected": args.collect_profiles}
+               "forwardedBytes": workload.forwarded, "profilesCollected": collect_profiles,
+               "realRsync": ssh is not None}
     (root / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"Fixed workload passed: {len(workload.scenarios)} scenarios, {sum(workload.requests.values())} requests, "
           f"{workload.forwarded} forwarded bytes", flush=True)

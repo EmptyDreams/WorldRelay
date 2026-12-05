@@ -56,6 +56,15 @@ class ShutdownTest(unittest.TestCase):
         process.kill.assert_called_once_with()
         self.assertEqual(process.wait.call_count, 2)
 
+    def test_requested_crash_kills_without_running_normal_shutdown(self):
+        process = Mock(returncode=-9)
+        process.poll.return_value = None
+        process.wait.return_value = -signal.SIGKILL if hasattr(signal, "SIGKILL") else 1
+        smoke_server.stop_server(process, "server.log", crash=True)
+        process.terminate.assert_not_called()
+        process.kill.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=15)
+
 
 class ProfileTest(unittest.TestCase):
     def launch(self, command, *, cwd, stdout, **_):
@@ -96,6 +105,19 @@ class ProfileTest(unittest.TestCase):
                         with smoke_server.running_server(["server"], root, "wss", 1, profile=profile):
                             if empty:
                                 profile.touch()
+
+    def test_crash_is_only_injected_after_successful_fixture_preparation(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(smoke_server.subprocess, "Popen", side_effect=self.launch), \
+                patch.object(smoke_server, "stop_server") as stop:
+            root = Path(temporary)
+            with smoke_server.running_server(["server"], root, "wss", 1, crash=True):
+                pass
+            self.assertTrue(stop.call_args.kwargs["crash"])
+            with self.assertRaisesRegex(RuntimeError, "fixture failed"):
+                with smoke_server.running_server(["server"], root, "wss", 2, crash=True):
+                    raise RuntimeError("fixture failed")
+            self.assertFalse(stop.call_args.kwargs["crash"])
 
 
 if __name__ == "__main__":

@@ -163,9 +163,18 @@ jobs:
           python3 -B .github/scripts/check-native-compatibility.py --arch "${{ matrix.arch }}" \
             --report server/build/native/compatibility.json server/build/native/worldrelay-server
 
-      - name: Verify PGO optimized server with fixed workload
+      - name: Prepare isolated SSH transfer tools
+        timeout-minutes: 5
         run: |
-          python3 -B .github/scripts/train-server.py \
+          if ! command -v rsync || ! command -v rrsync || ! test -x /usr/sbin/sshd; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server rsync
+          fi
+          sudo install -d -m 0755 /run/sshd
+
+      - name: Verify release binary, interrupted handover and real transfers
+        run: |
+          python3 -B .github/scripts/train-server.py --real-rsync \
             --work-dir server/build/native/verify -- server/build/native/worldrelay-server
 
       - name: Upload PGO profiles and workload reports

@@ -55,9 +55,15 @@ def websocket(port):
             raise RuntimeError("WebSocket upgrade failed")
 
 
-def stop_server(process, log):
+def stop_server(process, log, *, crash=False):
     if process.poll() is not None:
         raise RuntimeError(f"Server exited before requested shutdown with {process.returncode}; see {log}")
+    if crash:
+        process.kill()
+        code = process.wait(timeout=15)
+        if os.name == "posix" and code != -signal.SIGKILL:
+            raise RuntimeError(f"Server exited with {code} instead of the requested process kill; see {log}")
+        return
     process.terminate()
     try:
         process.wait(timeout=15)
@@ -72,7 +78,7 @@ def stop_server(process, log):
 
 
 @contextmanager
-def running_server(command, directory, mode, attempt, *, properties=None, profile=None):
+def running_server(command, directory, mode, attempt, *, properties=None, profile=None, crash=False):
     config = directory / "server.properties"
     config.write_text(
         "http.bind-address=127.0.0.1\nhttp.port=0\nregistration.port=0\n"
@@ -93,6 +99,7 @@ def running_server(command, directory, mode, attempt, *, properties=None, profil
         runtime_command[option_index:option_index] = runtime_options
         process = subprocess.Popen(runtime_command, cwd=directory,
                                    stdout=output, stderr=subprocess.STDOUT)
+        completed = False
         try:
             deadline = time.monotonic() + 45
             while True:
@@ -105,8 +112,9 @@ def running_server(command, directory, mode, attempt, *, properties=None, profil
                 time.sleep(0.1)
             api, admin, tunnel = map(int, ports)
             yield api, admin, tunnel
+            completed = True
         finally:
-            stop_server(process, log)
+            stop_server(process, log, crash=crash and completed)
     if profile is not None and (not profile.is_file() or profile.stat().st_size == 0):
         raise RuntimeError(f"PGO profile was not written; see {log}")
 
