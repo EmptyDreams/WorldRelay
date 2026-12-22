@@ -5,6 +5,7 @@ import top.kmar.worldrelay.server.protocol.HostEndpoint;
 import top.kmar.worldrelay.server.protocol.OwnershipView;
 import top.kmar.worldrelay.server.protocol.WorldSummary;
 import top.kmar.worldrelay.snapshot.SnapshotFiles;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -823,8 +824,7 @@ public final class WorldStore implements AutoCloseable {
         Path snapshots = world.resolve("snapshots"), target = snapshots.resolve(request.restoreId());
         requireLocalPath(snapshots, true);
         if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-            var manifest = top.kmar.worldrelay.snapshot.SnapshotManifest.read(target.resolve("manifest.bin"), request.manifestHash());
-            SnapshotFiles.verify(target.resolve("world"), manifest);
+            SnapshotPayload.verify(target, request.manifestHash());
         } else Files.move(candidate, target, StandardCopyOption.ATOMIC_MOVE);
         SnapshotFiles.forceDirectory(snapshots);
         SnapshotFiles.forceDirectory(world);
@@ -981,8 +981,7 @@ public final class WorldStore implements AutoCloseable {
         Path target = snapshots.resolve(uploadId);
         if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
             // 上次可能在快照落盘后、元数据提交前崩溃。旧候选只能按完全相同清单复用。
-            var manifest = top.kmar.worldrelay.snapshot.SnapshotManifest.read(target.resolve("manifest.bin"), hash);
-            SnapshotFiles.verify(target.resolve("world"), manifest);
+            SnapshotPayload.verify(target, hash);
         } else Files.move(candidate, target, StandardCopyOption.ATOMIC_MOVE);
         SnapshotFiles.forceDirectory(snapshots);
         SnapshotFiles.forceDirectory(world);

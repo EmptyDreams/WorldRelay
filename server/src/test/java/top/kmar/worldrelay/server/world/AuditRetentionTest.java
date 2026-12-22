@@ -1,5 +1,6 @@
 package top.kmar.worldrelay.server.world;
 
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -171,8 +172,8 @@ class AuditRetentionTest {
             assertEquals(List.of(template.commits().getLast().uploadId()), compacted.commits().stream().map(WorldMetadata.Commit::uploadId).toList());
             assertTrue(compacted.cancellations().getFirst().epoch() > seed.original().cancellations().getFirst().epoch());
             assertEquals(2L, compacted.state().committedVersion());
-            assertEquals("first-world", Files.readString(data.snapshot(data.first()).resolve("world/level.dat")));
-            assertEquals("second-world", Files.readString(data.snapshot(data.second()).resolve("world/level.dat")));
+            assertEquals("first-world", Files.readString(SnapshotPayload.file(data.snapshot(data.first()), "level.dat")));
+            assertEquals("second-world", Files.readString(SnapshotPayload.file(data.snapshot(data.second()), "level.dat")));
             assertEquals(2, store.snapshotReferences(compacted).size());
             try (var retention = new WorldRetention(store, root.resolve("transfers"), RetentionConfig.defaults())) {
                 assertEquals(1L, new WorldBackups(store, retention).preview(seed.world(), 1).backupVersion());

@@ -346,7 +346,7 @@ public final class WorldRetention implements AutoCloseable {
 
     /** 不跟随链接；遇到 junction 等别名目录时拒绝递归，避免越出受管目录。 */
     @SuppressWarnings("NullableProblems") // JDK-only 服务端不为文件遍历回调引入外部空值注解。
-    private static void deleteTree(Path target) throws IOException {
+    static void deleteTree(Path target) throws IOException {
         Path absolute = target.toAbsolutePath().normalize();
         SnapshotFiles.requireDirectory(absolute.getParent());
         try (var parent = Files.newDirectoryStream(absolute.getParent())) {

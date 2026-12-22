@@ -3,6 +3,7 @@ package top.kmar.worldrelay.server.world;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import top.kmar.worldrelay.snapshot.SnapshotFiles;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 import top.kmar.worldrelay.snapshot.SnapshotManifest;
 
 import java.io.IOException;
@@ -107,8 +108,9 @@ class CommitReceiptRetentionTest {
     }
 
     private static void payload(Path path, Seed seed) throws IOException {
-        Files.createDirectories(path.resolve("world"));
-        Files.writeString(path.resolve("world/level.dat"), "world-data");
+        Path level = SnapshotPayload.file(path, "level.dat");
+        Files.createDirectories(level.getParent());
+        Files.writeString(level, "world-data");
         Files.write(path.resolve("manifest.bin"), seed.manifest());
     }
 

@@ -6,7 +6,9 @@ import top.kmar.worldrelay.server.http.WorldListHandler;
 import top.kmar.worldrelay.server.http.WorldOwnershipHandler;
 import top.kmar.worldrelay.server.tunnel.TunnelGateway;
 import top.kmar.worldrelay.server.world.WorldStore;
+import top.kmar.worldrelay.server.world.WorldBackups;
 
+import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
 
 /** 独立协调服务的启动入口，负责配置、路由装配和服务生命周期。 */
@@ -18,6 +20,13 @@ public final class WorldRelayServer {
     public static void main(String[] args) {
         System.Logger logger = System.getLogger(WorldRelayServer.class.getName());
         try {
+            if (args.length > 0 && "--export-snapshot".equals(args[0])) {
+                if (args.length != 4) throw new IllegalArgumentException("--export-snapshot <snapshot> <manifest-sha256> <new-world>");
+                Path target = Path.of(args[3]).toAbsolutePath().normalize();
+                WorldBackups.exportSnapshot(Path.of(args[1]), args[2], target);
+                logger.log(System.Logger.Level.INFO, "Verified snapshot exported to {0}", target);
+                return;
+            }
             if (args.length == 1 && "--config".equals(args[0])) {
                 boolean created = ServerConfig.createDefaultFile(ServerConfig.CONFIG_FILE);
                 ServerConfig.load(ServerConfig.CONFIG_FILE).createDirectories();
@@ -56,7 +65,8 @@ public final class WorldRelayServer {
                 }
             }
         } catch (Exception failure) {
-            logger.log(System.Logger.Level.ERROR, "Unable to start WorldRelay HTTP server", failure);
+            logger.log(System.Logger.Level.ERROR, args.length > 0 && "--export-snapshot".equals(args[0])
+                ? "Snapshot export failed" : "Unable to start WorldRelay HTTP server", failure);
             System.exit(1);
         }
     }

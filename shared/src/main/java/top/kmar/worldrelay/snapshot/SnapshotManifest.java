@@ -17,7 +17,6 @@ public record SnapshotManifest(List<Entry> entries) {
     public static final long MAX_BYTES = 100L * 1024 * 1024 * 1024;
     public static final int MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
     private static final int MAGIC = 0x57525332;
-    private static final int LEGACY_MAGIC = 0x57525331;
 
     public record Entry(String path, boolean directory, long size, String sha256) {
 
@@ -53,7 +52,7 @@ public record SnapshotManifest(List<Entry> entries) {
         }
         Entry level = names.get("level.dat");
         if (level == null || level.directory || level.size == 0) throw new IllegalArgumentException("Snapshot has no level.dat");
-        if (names.containsKey("session.lock")) throw new IllegalArgumentException("Session locks are not portable");
+        if (folded.contains("session.lock")) throw new IllegalArgumentException("Session locks are not portable");
     }
 
     public byte[] encode() throws IOException {
@@ -84,11 +83,7 @@ public record SnapshotManifest(List<Entry> entries) {
     public static SnapshotManifest decode(byte[] bytes) throws IOException {
         if (bytes.length > MAX_MANIFEST_BYTES) throw new IOException("Manifest exceeds quota");
         try (DataInputStream input = new DataInputStream(new ByteArrayInputStream(bytes))) {
-            int format = input.readInt();
-            if (format == LEGACY_MAGIC) {
-                // 已发布快照仍按原始字节校验摘要；旧清单的环境指纹不再参与存档加载。
-                input.skipNBytes(input.readUnsignedShort());
-            } else if (format != MAGIC) throw new IOException("Unsupported snapshot format");
+            if (input.readInt() != MAGIC) throw new IOException("Unsupported snapshot format");
             int count = input.readInt();
             if (count < 0 || count > MAX_ENTRIES) throw new IOException("Invalid manifest length");
             List<Entry> entries = new ArrayList<>();
@@ -107,7 +102,7 @@ public record SnapshotManifest(List<Entry> entries) {
             || path.indexOf('\\') >= 0 || path.matches(".*[:*?\"<>|].*")) throw new IllegalArgumentException("Unsafe snapshot path");
         for (String part : path.split("/", -1)) {
             if (part.isEmpty() || part.endsWith(".") || part.endsWith(" ")
-                || part.getBytes(StandardCharsets.UTF_8).length > 255
+                || part.length() > 255 || !StandardCharsets.UTF_8.newEncoder().canEncode(part)
                 || part.matches("(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\..*)?")) {
                 throw new IllegalArgumentException("Nonportable snapshot path");
             }

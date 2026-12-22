@@ -7,8 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import top.kmar.mc.worldreplay.playerdata.SharedPlayerData;
 import top.kmar.mc.worldreplay.sync.RsyncMode;
-import top.kmar.worldrelay.snapshot.SnapshotFiles;
-import top.kmar.worldrelay.snapshot.SnapshotManifest;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -48,10 +47,7 @@ class LocalWorldCleanupTest {
 
     private static String payload(LocalWorldSessionStore store, long epoch, String direction, Path source) throws IOException {
         Path payload = store.transfer(epoch, direction);
-        SnapshotFiles.copyIsolated(source, payload.resolve("world"), false);
-        byte[] manifest = SnapshotFiles.scan(payload.resolve("world")).encode();
-        Files.write(payload.resolve("manifest.bin"), manifest);
-        return SnapshotManifest.hash(manifest);
+        return SnapshotPayload.pack(source, payload);
     }
 
     /** 提交成功后只留下最新增量缓存，清除旧任期、当前工作目录和多余临时副本，其他世界不受影响。 */
@@ -79,11 +75,11 @@ class LocalWorldCleanupTest {
         try (var children = Files.list(epoch)) {
             assertEquals(java.util.List.of("upload"), children.map(path -> path.getFileName().toString()).toList());
         }
-        assertEquals("committed-progress", Files.readString(epoch.resolve("upload/world/level.dat")));
+        assertEquals("committed-progress", Files.readString(SnapshotPayload.file(epoch.resolve("upload"), "level.dat")));
         assertEquals("unrelated-world", Files.readString(otherWorld.resolve("level.dat")));
         var cache = store.cache();
         assertNotNull(cache);
-        SnapshotFiles.verify(cache.payload().resolve("world"), SnapshotManifest.read(cache.payload().resolve("manifest.bin"), cache.hash()));
+        SnapshotPayload.verify(cache.payload(), cache.hash());
     }
 
     /** 下载目标校验失败时保留失败存档和旧缓存，完整新副本成功后才替换索引并删除旧数据。 */
@@ -151,7 +147,7 @@ class LocalWorldCleanupTest {
         store.cleanupAfterCheckpoint();
         assertEquals(uploading, store.read());
         assertEquals("retry-progress", Files.readString(current.resolve("level.dat")));
-        assertEquals("retry-progress", Files.readString(store.transfer(2, "upload").resolve("world/level.dat")));
+        assertEquals("retry-progress", Files.readString(SnapshotPayload.file(store.transfer(2, "upload"), "level.dat")));
         assertFalse(Files.exists(older.getParent().getParent()));
         var committed = uploading.with(LocalWorldSession.Stage.COMMITTED, "world");
         store.write(committed);
@@ -180,7 +176,7 @@ class LocalWorldCleanupTest {
         }
         store.cleanupAfterCheckpoint();
         assertFalse(Files.exists(old.getParent().getParent()));
-        assertEquals("committed-progress", Files.readString(store.transfer(2, "upload").resolve("world/level.dat")));
+        assertEquals("committed-progress", Files.readString(SnapshotPayload.file(store.transfer(2, "upload"), "level.dat")));
     }
 
     /** 旧目录包含指向受管范围外的链接时不递归进入，外部文件保持原样。 */

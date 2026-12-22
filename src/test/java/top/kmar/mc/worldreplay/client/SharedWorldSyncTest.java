@@ -5,7 +5,7 @@ import net.minecraft.util.DirectoryLock;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import top.kmar.mc.worldreplay.sync.RsyncMode;
-import top.kmar.worldrelay.snapshot.SnapshotFiles;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 import top.kmar.worldrelay.snapshot.SnapshotManifest;
 
 import java.io.IOException;
@@ -66,13 +66,13 @@ class SharedWorldSyncTest {
         store.write(uploading);
         assertEquals(uploading, store.read());
         assertEquals(7L, uploading.baseVersion());
-        assertFalse(Files.exists(store.transfer(2, "upload").resolve("world/session.lock")));
+        assertFalse(Files.exists(SnapshotPayload.file(store.transfer(2, "upload"), "session.lock")));
         Files.writeString(world.resolve("level.dat"), "later-work-copy");
         assertEquals(uploading, SharedWorldSync.prepareUpload(uploading, store));
         var manifest = SnapshotManifest.read(store.transfer(2, "upload").resolve("manifest.bin"), uploading.manifestHash());
-        SnapshotFiles.verify(store.transfer(2, "upload").resolve("world"), manifest);
-        assertEquals("first-save", Files.readString(store.transfer(2, "upload").resolve("world/level.dat")));
-        assertEquals("mod-owned-data", Files.readString(store.transfer(2, "upload").resolve("world/mod-data/session.lock")));
+        assertEquals(manifest, SnapshotPayload.verify(store.transfer(2, "upload"), uploading.manifestHash()));
+        assertEquals("first-save", Files.readString(SnapshotPayload.file(store.transfer(2, "upload"), "level.dat")));
+        assertEquals("mod-owned-data", Files.readString(SnapshotPayload.file(store.transfer(2, "upload"), "mod-data/session.lock")));
         assertEquals("later-work-copy", Files.readString(world.resolve("level.dat")));
     }
 
@@ -99,7 +99,7 @@ class SharedWorldSyncTest {
             var store = new LocalWorldSessionStore(game, settings.serverUri().toString(), "Alice", UUID.randomUUID(), session.worldId());
             SharedWorldSync.upload(game, settings, "Alice", session, store);
             assertEquals(2, queries.get());
-            assertFalse(Files.exists(store.temporary().resolve("identity")));
+            assertFalse(Files.exists(store.root().resolve("tmp")));
             assertNotNull(store.cache());
         } finally {
             server.stop(0);
@@ -114,16 +114,16 @@ class SharedWorldSyncTest {
         Files.writeString(world.resolve("session.lock"), "active");
         var initial = SharedWorldCheckpoint.fileState(world);
         Path payload = game.resolve("checkpoint");
+        String hash;
         try (DirectoryLock ignored = DirectoryLock.create(world)) {
-            SharedWorldCheckpoint.copy(world, payload);
+            hash = SharedWorldCheckpoint.copy(world, payload);
         }
         Files.writeString(level, "b");
         Files.setLastModifiedTime(level, FileTime.from(Instant.EPOCH.plusSeconds(60)));
         assertNotEquals(initial, SharedWorldCheckpoint.fileState(world));
-        assertFalse(Files.exists(payload.resolve("world/session.lock")));
-        var hash = SharedWorldSync.writeManifest(payload);
-        SnapshotFiles.verify(payload.resolve("world"), SnapshotManifest.read(payload.resolve("manifest.bin"), hash));
-        assertEquals("a", Files.readString(payload.resolve("world/level.dat")));
+        assertFalse(Files.exists(SnapshotPayload.file(payload, "session.lock")));
+        SnapshotPayload.verify(payload, hash);
+        assertEquals("a", Files.readString(SnapshotPayload.file(payload, "level.dat")));
     }
 
     /** 回执可跨客户端进程恢复，保留房主会话并推进同一任期的基础版本。 */

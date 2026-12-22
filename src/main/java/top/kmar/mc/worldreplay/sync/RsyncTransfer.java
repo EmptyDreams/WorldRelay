@@ -60,15 +60,27 @@ public final class RsyncTransfer {
 
     }
 
+    /** 仅在新建的专用子目录上设置权限，不更改用户指定的父目录。 */
+    public static Path privateDirectory(Path root, String prefix) throws IOException {
+        Path directory = Files.createTempDirectory(root, prefix);
+        try {
+            if (Files.getFileStore(directory).supportsFileAttributeView("posix"))
+                Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwx------"));
+            else privateAcl(directory, true);
+            return directory;
+        } catch (IOException failure) {
+            Files.deleteIfExists(directory);
+            throw failure;
+        }
+    }
+
     public static Result run(
         BundledRsync.Executables tools, RsyncCommand transfer, Credentials credentials,
         Path payload, Path temporaryRoot, Consumer<Progress> onProgress
     ) throws IOException {
         Files.createDirectories(temporaryRoot);
-        Path secret = Files.createTempDirectory(temporaryRoot, "ssh-");
+        Path secret = privateDirectory(temporaryRoot, "ssh-");
         boolean posix = Files.getFileStore(secret).supportsFileAttributeView("posix");
-        if (posix) Files.setPosixFilePermissions(secret, PosixFilePermissions.fromString("rwx------"));
-        else privateAcl(secret, true);
         try {
             Path identity = secret.resolve("identity");
             Path knownHosts = secret.resolve("known_hosts");

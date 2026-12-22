@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import top.kmar.mc.worldreplay.WorldRelay;
 import top.kmar.worldrelay.snapshot.SnapshotManifest;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -99,12 +100,6 @@ final class LocalWorldSessionStore {
         return checkpoint;
     }
 
-    Path temporary() throws IOException {
-        Path path = root.resolve("tmp");
-        createDirectories(path);
-        return path;
-    }
-
     record Cache(Path payload, String hash, boolean imported) {
 
     }
@@ -158,7 +153,7 @@ final class LocalWorldSessionStore {
                 && (latest == null || !latest.imported())) {
                 Path uploaded = root.resolve("work").resolve(Long.toString(session.epoch())).resolve("upload");
                 if ((latest == null || !latest.payload().equals(uploaded) || !latest.hash().equals(session.manifestHash()))
-                    && Files.isDirectory(uploaded.resolve("world"), LinkOption.NOFOLLOW_LINKS)) {
+                    && SnapshotPayload.hasFiles(uploaded)) {
                     SnapshotManifest.read(uploaded.resolve(SnapshotManifest.FILE_NAME), session.manifestHash());
                     cache(session, "upload", session.manifestHash());
                     latest = cache();

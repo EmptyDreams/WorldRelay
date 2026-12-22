@@ -3,6 +3,7 @@ package top.kmar.worldrelay.server.world;
 import top.kmar.worldrelay.server.auth.SshRegistrationConfig;
 import top.kmar.worldrelay.server.auth.UserStore;
 import top.kmar.worldrelay.snapshot.SnapshotFiles;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 import top.kmar.worldrelay.snapshot.SnapshotManifest;
 import top.kmar.worldrelay.sync.RsyncCommand;
 
@@ -56,7 +57,7 @@ public final class WorldTransfers {
         return begin(worldId, owner, base, uploadId, upload, false);
     }
 
-    @SuppressWarnings({"try", "unused"}) // 资源只用于阻止清理活动复制的临时目录。
+    @SuppressWarnings({"try", "unused"}) // 持有保护句柄，防止清理任务在复制期间删除临时目录。
     public Ticket begin(String worldId, WorldStore.Identity owner, Long base, String uploadId, boolean upload, boolean checkpoint)
         throws IOException, WorldAccessException {
         WorldStore.validateId(uploadId);
@@ -74,17 +75,16 @@ public final class WorldTransfers {
                     Path content = seed.resolve("payload");
                     if (source == null) {
                         Files.createDirectory(content);
-                        Files.createDirectory(content.resolve("world"));
+                        Files.createDirectory(content.resolve("files"));
                     } else {
-                        SnapshotFiles.copyIsolated(source.directory(), content, false);
-                        SnapshotManifest manifest = SnapshotManifest.read(content.resolve(SnapshotManifest.FILE_NAME), source.manifestHash());
-                        SnapshotFiles.verify(content.resolve("world"), manifest);
+                        SnapshotPayload.copyVerified(source.directory(), source.manifestHash(), content);
                     }
                     Files.move(content, payload, StandardCopyOption.ATOMIC_MOVE);
                     Files.delete(seed);
                     SnapshotFiles.forceDirectory(directory);
                 }
                 SnapshotFiles.requireDirectory(payload);
+                if (!SnapshotPayload.hasFiles(payload)) throw new IOException("Expected flat-v1 transfer data");
                 // 大型复制期间任期可能改变，签发密钥前再次检查。
                 worlds.prepareTransfer(worldId, owner, base, upload, checkpoint);
                 if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("Transfer preparation interrupted");
@@ -115,15 +115,7 @@ public final class WorldTransfers {
                 Path candidate = worlds.candidateDirectory(worldId, owner).resolve("payload");
                 // 旧连接仍可能写入暂存区，私有副本不包含任何共享 inode，也不允许跟随链接。
                 SnapshotFiles.copyIsolated(directory.resolve("payload"), candidate, !isWindows());
-                try (var entries = Files.list(candidate)) {
-                    if (!entries.map(p -> p.getFileName().toString()).sorted().toList().equals(java.util.List.of("manifest.bin", "world"))) {
-                        throw new IOException("Unexpected files in transfer payload");
-                    }
-                }
-                SnapshotManifest manifest = SnapshotManifest.read(candidate.resolve(SnapshotManifest.FILE_NAME), hash);
-                if (Files.exists(candidate.resolve("world/session.lock"), LinkOption.NOFOLLOW_LINKS))
-                    throw new IOException("Session locks must not be uploaded");
-                SnapshotFiles.verify(candidate.resolve("world"), manifest);
+                SnapshotPayload.verify(candidate, hash);
                 // 所有文件及目录都已 force，原子发布前再次检查身份、任期、基础版本。
                 long version = worlds.publishSnapshot(worldId, owner, base, uploadId, hash, candidate, checkpoint);
                 try {
@@ -228,8 +220,8 @@ public final class WorldTransfers {
 
             private void check(java.nio.file.attribute.BasicFileAttributes attrs) throws IOException {
                 if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("Storage check interrupted");
-                total[0] += attrs.size();
-                if (++count[0] > SnapshotManifest.MAX_ENTRIES + 4 || total[0] > SnapshotManifest.MAX_BYTES + SnapshotManifest.MAX_MANIFEST_BYTES)
+                if (!attrs.isDirectory()) total[0] = Math.addExact(total[0], attrs.size());
+                if (++count[0] > SnapshotPayload.MAX_TRANSFER_ENTRIES || total[0] > SnapshotManifest.MAX_BYTES + SnapshotManifest.MAX_MANIFEST_BYTES)
                     throw new IOException("Transfer exceeds quota");
             }
         });

@@ -4,8 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import top.kmar.worldrelay.server.auth.TransferTestUsers;
-import top.kmar.worldrelay.snapshot.SnapshotFiles;
-import top.kmar.worldrelay.snapshot.SnapshotManifest;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -115,7 +114,7 @@ class WorldManagementTest {
             Instant deletedAt = retention.delete(preview);
             assertEquals(clock.now, deletedAt);
             Path archive = data.root().resolve(".deleted-" + data.world() + "-" + preview.deleteId());
-            assertEquals("second-world", Files.readString(archive.resolve("snapshots").resolve(data.second()).resolve("world/level.dat")));
+            assertEquals("second-world", Files.readString(SnapshotPayload.file(archive.resolve("snapshots").resolve(data.second()), "level.dat")));
             retention.sweep();
             assertTrue(Files.isDirectory(archive));
             assertFalse(Files.exists(orphan));
@@ -179,11 +178,8 @@ class WorldManagementTest {
             store.stop(data.world(), owner, WorldStore.StopStage.BEGIN, 2L);
             store.prepareTransfer(data.world(), owner, 2L, true);
             Path candidate = store.candidateDirectory(data.world(), owner).resolve("payload");
-            Files.createDirectories(candidate.resolve("world"));
-            Files.writeString(candidate.resolve("world/level.dat"), "third-world");
-            byte[] manifest = SnapshotFiles.scan(candidate.resolve("world")).encode();
-            Files.write(candidate.resolve("manifest.bin"), manifest);
-            String upload = BackupTestWorld.id(), hash = SnapshotManifest.hash(manifest);
+            String hash = BackupTestWorld.level(candidate, "third-world");
+            String upload = BackupTestWorld.id();
             users.setEnabled("Dev", false);
             assertEquals("USER_DISABLED", assertThrows(WorldAccessException.class,
                 () -> store.publishSnapshot(data.world(), owner, 2L, upload, hash, candidate)).code());

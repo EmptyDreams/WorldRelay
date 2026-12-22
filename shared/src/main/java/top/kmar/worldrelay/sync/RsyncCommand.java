@@ -54,7 +54,7 @@ public record RsyncCommand(String host, int port, String user, List<String> argu
     private static List<String> template(String host, String user, boolean upload) {
         String remote = user + "@" + (host.contains(":") ? "[" + host + "]" : host) + ":./";
         List<String> args = new ArrayList<>(List.of("-rt", "--checksum", "--no-whole-file", "--delete-delay", "--partial",
-            "--timeout=60", "--stats", "--exclude=/world/session.lock", "-e", SSH_PLACEHOLDER, "--"));
+            "--timeout=60", "--stats", "-e", SSH_PLACEHOLDER, "--"));
         args.add(upload ? "./" : remote);
         args.add(upload ? remote : "./");
         return List.copyOf(args);

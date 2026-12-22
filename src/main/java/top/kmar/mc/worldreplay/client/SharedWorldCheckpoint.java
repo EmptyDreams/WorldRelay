@@ -4,6 +4,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import org.jetbrains.annotations.NotNull;
 import top.kmar.worldrelay.snapshot.SnapshotFiles;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 import top.kmar.worldrelay.snapshot.SnapshotManifest;
 
 import java.io.IOException;
@@ -59,11 +60,12 @@ final class SharedWorldCheckpoint {
         original.forEach((level, noSave) -> level.noSave = noSave);
     }
 
-    static void copy(Path source, Path payload) throws IOException {
+    static String copy(Path source, Path payload) throws IOException {
         var before = fileState(source);
         Files.createDirectory(payload);
-        SnapshotFiles.copyWorld(source, payload.resolve("world"));
+        String hash = SnapshotPayload.pack(source, payload);
         if (!before.equals(fileState(source))) throw new IOException("World files changed during checkpoint copy");
+        return hash;
     }
 
     record FileState(boolean directory, long size, FileTime modified, Object key) {

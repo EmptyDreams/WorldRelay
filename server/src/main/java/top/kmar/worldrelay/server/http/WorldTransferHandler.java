@@ -136,6 +136,9 @@ public final class WorldTransferHandler implements HttpHandler {
                     if (reader.peek() == JsonToken.NULL) reader.nextNull();
                     else base = reader.nextLong();
                 }
+                case "layout" -> {
+                    if (!reader.nextString().equals("flat-v1")) throw new IllegalArgumentException();
+                }
                 case "manifestHash" -> hash = reader.nextString();
                 default -> throw new IllegalArgumentException("Unknown transfer field");
             }
@@ -144,6 +147,7 @@ public final class WorldTransferHandler implements HttpHandler {
         reader.finish();
         Set<String> expected = new HashSet<>(Set.of("worldId", "deviceId", "sessionId", "epoch", "baseVersion", "uploadId"));
         if (action.commit() || action.status()) expected.add("manifestHash");
+        else expected.add("layout");
         if (!fields.equals(expected) || epoch < 1 || (base != null && base < 1)
             || ((action.commit() || action.status()) && (hash == null || !hash.matches("[0-9a-f]{64}"))))
             throw new IllegalArgumentException();

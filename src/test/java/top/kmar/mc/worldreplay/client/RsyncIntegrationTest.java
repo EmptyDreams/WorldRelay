@@ -8,6 +8,7 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 import top.kmar.mc.worldreplay.sync.RsyncMode;
 import top.kmar.worldrelay.snapshot.SnapshotFiles;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -66,7 +67,7 @@ class RsyncIntegrationTest {
         assertEquals("train-one", Files.readString(bWorld.resolve("模组数据/列车.dat")));
         assertTrue(Files.isDirectory(bWorld.resolve("模组数据/空目录")));
         // 下载密钥已被撤销；破坏下载缓存后重试，必须签发新密钥并重新修复、校验缓存。
-        Files.writeString(storeB.transfer(b.epoch(), "download").resolve("world/level.dat"), "corrupt-cache");
+        Files.writeString(SnapshotPayload.file(storeB.transfer(b.epoch(), "download"), "level.dat"), "corrupt-cache");
         assertEquals(bWorld, SharedWorldSync.download(game, settingsB, bob, b, storeB));
         for (int index = 1024 * 1024; index < 1024 * 1024 + 4096; index++) {
             chunks[index] ^= 0x5a;

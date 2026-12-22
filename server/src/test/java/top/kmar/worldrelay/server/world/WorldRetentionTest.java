@@ -2,8 +2,6 @@ package top.kmar.worldrelay.server.world;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import top.kmar.worldrelay.snapshot.SnapshotFiles;
-import top.kmar.worldrelay.snapshot.SnapshotManifest;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -92,11 +90,7 @@ class WorldRetentionTest {
         store.stop(world, owner, WorldStore.StopStage.BEGIN, base);
         store.prepareTransfer(world, owner, base, true);
         Path payload = store.candidateDirectory(world, owner).resolve("payload");
-        Files.createDirectories(payload.resolve("world"));
-        Files.writeString(payload.resolve("world/level.dat"), at);
-        byte[] manifest = SnapshotFiles.scan(payload.resolve("world")).encode();
-        Files.write(payload.resolve("manifest.bin"), manifest);
-        String upload = id(), hash = SnapshotManifest.hash(manifest);
+        String upload = id(), hash = BackupTestWorld.level(payload, at);
         store.publishSnapshot(world, owner, base, upload, hash, payload);
         var result = new Saved(world, upload, hash, base, owner,
             root.resolve("worlds").resolve(world).resolve("snapshots").resolve(upload));

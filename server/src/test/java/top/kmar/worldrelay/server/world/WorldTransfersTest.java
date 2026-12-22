@@ -7,6 +7,7 @@ import top.kmar.worldrelay.server.auth.TransferTestUsers;
 import top.kmar.worldrelay.server.auth.UserStore;
 import top.kmar.worldrelay.server.protocol.HostEndpoint;
 import top.kmar.worldrelay.snapshot.SnapshotFiles;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 import top.kmar.worldrelay.snapshot.SnapshotManifest;
 
 import java.io.IOException;
@@ -64,13 +65,63 @@ class WorldTransfersTest {
     }
 
     private String manifest(Path payload) throws IOException {
-        byte[] bytes = SnapshotFiles.scan(payload.resolve("world")).encode();
-        Files.write(payload.resolve("manifest.bin"), bytes);
+        Path file = payload.resolve("manifest.bin");
+        var previous = SnapshotManifest.decode(Files.readAllBytes(file));
+        var entries = new java.util.ArrayList<SnapshotManifest.Entry>();
+        for (var entry : previous.entries()) {
+            if (entry.directory()) entries.add(entry);
+            else {
+                Path item = SnapshotPayload.file(payload, entry.path());
+                if (Files.exists(item)) {
+                    entries.add(new SnapshotManifest.Entry(entry.path(), false, Files.size(item), SnapshotFiles.hashFile(item)));
+                } else if (Files.isDirectory(item.getParent())) {
+                    try (var children = Files.list(item.getParent())) {
+                        if (children.findAny().isPresent()) continue;
+                    }
+                    Files.delete(item.getParent());
+                }
+            }
+        }
+        byte[] bytes = new SnapshotManifest(entries).encode();
+        Files.write(file, bytes);
         return SnapshotManifest.hash(bytes);
     }
 
+    @Test
+    void flatUploadIsPrivateAndSeedsVerifiedDownload() throws Exception {
+        try (var users = users(); var worlds = WorldStore.open(root.resolve("worlds"))) {
+            var transfers = new WorldTransfers(worlds, users, ssh());
+            String world = create(worlds), id = id();
+            var alice = acquire(worlds, world, "Alice");
+            worlds.stop(world, alice, BEGIN, null);
+            transfers.begin(world, alice, null, id, true);
+            Path incoming = payload(world, alice, id);
+            Files.delete(incoming.resolve("files")); // 模拟 rsync 填入完整负载。
+            Path source = Files.createDirectory(root.resolve("original"));
+            Files.writeString(source.resolve("level.dat"), "first");
+            Files.createDirectories(source.resolve("mod/empty"));
+            String hash = SnapshotPayload.pack(source, incoming);
+            Path item = SnapshotPayload.file(incoming, "level.dat");
+            Files.writeString(item, "wrong");
+            assertThrows(IOException.class, () -> transfers.commit(world, alice, null, id, hash));
+            assertEquals(alice.sessionId(), worlds.heartbeat(world, alice, null).sessionId());
+            Files.writeString(item, "first");
+            assertEquals(1, transfers.commit(world, alice, null, id, hash));
+            Files.writeString(item, "later");
+            var bob = acquire(worlds, world, "Bob");
+            var committed = worlds.prepareTransfer(world, bob, 1L, false).directory();
+            assertTrue(SnapshotPayload.hasFiles(committed));
+            SnapshotPayload.verify(committed, hash);
+            String get = id();
+            transfers.begin(world, bob, 1L, get, false);
+            Path dir = payload(world, bob, get).getParent().getParent();
+            SnapshotPayload.verify(dir.resolve("download-" + get + "/payload"), hash);
+            assertFalse(Files.exists(committed.resolve("world")));
+        }
+    }
+
     private void firstSave(Path payload) throws IOException {
-        Path world = payload.resolve("world");
+        Path world = Files.createTempDirectory(root, "source-");
         Files.writeString(world.resolve("level.dat"), "test-level-data");
         Files.createDirectories(world.resolve("playerdata"));
         Files.writeString(world.resolve("playerdata/player.dat"), "inventory-end-chest-position-xp");
@@ -78,6 +129,8 @@ class WorldTransfersTest {
         Files.writeString(world.resolve("dimensions/mod/moon/region/r.0.0.mca"), "blocks-and-entities");
         Files.createDirectories(world.resolve("unknown-mod/empty"));
         Files.writeString(world.resolve("unknown-mod/train.dat"), "train-one");
+        Files.delete(payload.resolve("files"));
+        SnapshotPayload.pack(world, payload);
     }
 
     /** 在线发布推进基础版本，原房主可继续联机并从该版本正常交接。 */
@@ -122,8 +175,8 @@ class WorldTransfersTest {
             String finalUpload = id();
             transfers.begin(world, owner, 1L, finalUpload, true);
             Path finalPayload = payload(world, owner, finalUpload);
-            assertEquals("train-one", Files.readString(finalPayload.resolve("world/unknown-mod/train.dat")));
-            Files.writeString(finalPayload.resolve("world/unknown-mod/train.dat"), "train-two");
+            assertEquals("train-one", Files.readString(SnapshotPayload.file(finalPayload, "unknown-mod/train.dat")));
+            Files.writeString(SnapshotPayload.file(finalPayload, "unknown-mod/train.dat"), "train-two");
             assertEquals(2L, transfers.commit(world, owner, 1L, finalUpload, manifest(finalPayload)));
             assertEquals("FREE", worlds.list().getFirst().status());
             assertEquals("ACQUISITION_COMPLETED", assertThrows(WorldAccessException.class,
@@ -154,7 +207,7 @@ class WorldTransfersTest {
             assertEquals("INSUFFICIENT_STORAGE", assertThrows(WorldAccessException.class,
                 () -> transfers.commit(world, owner, null, upload, hash)).code());
             assertEquals("COMMITTING", worlds.heartbeat(world, owner, null).status());
-            assertEquals("train-one", Files.readString(payload.resolve("world/unknown-mod/train.dat")));
+            assertEquals("train-one", Files.readString(SnapshotPayload.file(payload, "unknown-mod/train.dat")));
             available.set(Long.MAX_VALUE);
             assertEquals(1, transfers.commit(world, owner, null, upload, hash));
             assertEquals("FREE", worlds.list().getFirst().status());
@@ -181,8 +234,8 @@ class WorldTransfersTest {
             assertEquals("FREE", worlds.list().getFirst().status());
             assertFalse(Files.readString(ssh().authorizedKeysFile()).contains(" worldrelay-transfer:"));
             Path first = root.resolve("worlds").resolve(world).resolve("snapshots").resolve(upload1);
-            Files.writeString(upload.resolve("world/level.dat"), "late-old-ssh-writer");
-            assertEquals("test-level-data", Files.readString(first.resolve("world/level.dat")));
+            Files.writeString(SnapshotPayload.file(upload, "level.dat"), "late-old-ssh-writer");
+            assertEquals("test-level-data", Files.readString(SnapshotPayload.file(first, "level.dat")));
 
             bob = acquire(worlds, world, "Bob");
             var view = worlds.heartbeat(world, bob, null);
@@ -192,13 +245,13 @@ class WorldTransfersTest {
             transfers.begin(world, bob, 1L, upload2, true);
             Path seeded = payload(world, bob, upload2);
             // 增量传输的基础是完整旧数据，且不是与权威版本共享的硬链接。
-            assertEquals("train-one", Files.readString(seeded.resolve("world/unknown-mod/train.dat")));
-            Files.writeString(seeded.resolve("world/unknown-mod/train.dat"), "train-two");
-            Files.delete(seeded.resolve("world/dimensions/mod/moon/region/r.0.0.mca"));
+            assertEquals("train-one", Files.readString(SnapshotPayload.file(seeded, "unknown-mod/train.dat")));
+            Files.writeString(SnapshotPayload.file(seeded, "unknown-mod/train.dat"), "train-two");
+            Files.delete(SnapshotPayload.file(seeded, "dimensions/mod/moon/region/r.0.0.mca"));
             hash2 = manifest(seeded);
             assertEquals(2, transfers.commit(world, bob, 1L, upload2, hash2));
-            assertEquals("train-one", Files.readString(first.resolve("world/unknown-mod/train.dat")));
-            assertTrue(Files.exists(first.resolve("world/dimensions/mod/moon/region/r.0.0.mca")));
+            assertEquals("train-one", Files.readString(SnapshotPayload.file(first, "unknown-mod/train.dat")));
+            assertTrue(Files.exists(SnapshotPayload.file(first, "dimensions/mod/moon/region/r.0.0.mca")));
             var next = acquire(worlds, world, "Alice");
             assertEquals(2L, worlds.heartbeat(world, next, null).committedVersion());
             // Bob 重试丢失的成功响应不能撤销 Alice 的新任期。
@@ -228,7 +281,7 @@ class WorldTransfersTest {
             Path payload = payload(world, alice, upload);
             firstSave(payload);
             String hash = manifest(payload);
-            Files.writeString(payload.resolve("world/unknown-mod/train.dat"), "train-two"); // 长度相同，mtime 不是验证依据。
+            Files.writeString(SnapshotPayload.file(payload, "unknown-mod/train.dat"), "train-two"); // 长度相同，mtime 不是验证依据。
             assertThrows(IOException.class, () -> transfers.commit(world, alice, null, upload, hash));
             assertEquals("COMMITTING", worlds.heartbeat(world, alice, null).status());
             assertThrows(WorldAccessException.class, () -> acquire(worlds, world, "Bob"));

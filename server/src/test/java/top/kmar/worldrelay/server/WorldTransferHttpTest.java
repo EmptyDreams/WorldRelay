@@ -8,8 +8,7 @@ import top.kmar.worldrelay.server.auth.TransferTestUsers;
 import top.kmar.worldrelay.server.auth.UserStore;
 import top.kmar.worldrelay.server.json.JsonReader;
 import top.kmar.worldrelay.server.world.WorldStore;
-import top.kmar.worldrelay.snapshot.SnapshotFiles;
-import top.kmar.worldrelay.snapshot.SnapshotManifest;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -64,7 +63,10 @@ class WorldTransferHttpTest {
             var before = poll(client, service, "commit-status", "{" + transfer + ",\"manifestHash\":\"" + expectedHash + "\"}", auth);
             assertEquals(200, before.statusCode());
             assertNull(field(before.body(), "version"));
-            var ticket = poll(client, service, "upload", "{" + transfer + "}", auth);
+            assertEquals(400, send(client, service, "upload", "{" + transfer + ",\"layout\":\"bad\"}", auth).statusCode());
+            assertEquals(400, send(client, service, "upload", "{" + transfer + "}", auth).statusCode());
+            String layout = ",\"layout\":\"flat-v1\"";
+            var ticket = poll(client, service, "upload", "{" + transfer + layout + "}", auth);
             assertEquals(200, ticket.statusCode());
             assertEquals("no-store", ticket.headers().firstValue("Cache-Control").orElseThrow());
             String privateKey = field(ticket.body(), "privateKey");
@@ -75,10 +77,10 @@ class WorldTransferHttpTest {
             try (var paths = Files.walk(config().ssh().transferDirectory())) {
                 payload = paths.filter(path -> path.getFileName().toString().equals("payload")).findFirst().orElseThrow();
             }
-            Files.writeString(payload.resolve("world/level.dat"), "synthetic-level");
-            byte[] manifest = SnapshotFiles.scan(payload.resolve("world")).encode();
-            Files.write(payload.resolve("manifest.bin"), manifest);
-            hash = SnapshotManifest.hash(manifest);
+            Files.delete(payload.resolve("files"));
+            Path source = Files.createDirectory(root.resolve("source"));
+            Files.writeString(source.resolve("level.dat"), "synthetic-level");
+            hash = SnapshotPayload.pack(source, payload);
             var committed = poll(client, service, "commit", "{" + transfer + ",\"manifestHash\":\"" + hash + "\"}", auth);
             assertEquals(200, committed.statusCode());
             assertEquals("1", field(committed.body(), "version"));

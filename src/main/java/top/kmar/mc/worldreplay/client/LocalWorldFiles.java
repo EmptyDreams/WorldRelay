@@ -5,6 +5,7 @@ import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
 import org.apache.commons.compress.archivers.zip.ZipFile;
 import org.apache.commons.compress.archivers.zip.UnixStat;
 import top.kmar.worldrelay.snapshot.SnapshotFiles;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 import top.kmar.worldrelay.snapshot.SnapshotManifest;
 
 import java.io.IOException;
@@ -112,12 +113,11 @@ final class LocalWorldFiles {
         ExportSource source = exportSource(store);
         SnapshotFiles.requireDirectory(source.world());
         try (var ignored = source.working() ? DirectoryLock.create(source.world()) : null) {
-            SnapshotManifest manifest = SnapshotFiles.scan(source.world());
-            if (source.expected() != null && !manifest.equals(source.expected())) throw new IOException("Local cache is incomplete or corrupt");
+            SnapshotManifest manifest = source.working() ? SnapshotFiles.scan(source.world()) : source.expected();
             LocalWorldSessionStore.createDirectories(target.getParent());
             Path temporary = Files.createTempFile(target.getParent(), ".worldrelay-export-", ".zip.part");
             try {
-                writeZip(source.world(), manifest, temporary);
+                writeZip(source, manifest, temporary);
                 try (var channel = java.nio.channels.FileChannel.open(temporary, StandardOpenOption.WRITE)) {
                     channel.force(true);
                 }
@@ -166,10 +166,11 @@ final class LocalWorldFiles {
     }
 
     private static ExportSource exportPayload(Path payload, String hash) throws IOException {
-        return new ExportSource(payload.resolve("world"), SnapshotManifest.read(payload.resolve(SnapshotManifest.FILE_NAME), hash), false);
+        return new ExportSource(payload, SnapshotPayload.verify(payload, hash), false);
     }
 
-    private static void writeZip(Path world, SnapshotManifest manifest, Path target) throws IOException {
+    private static void writeZip(ExportSource source, SnapshotManifest manifest, Path target) throws IOException {
+        Path world = source.world();
         MessageDigest digest;
         try {
             digest = MessageDigest.getInstance("SHA-256");
@@ -180,9 +181,9 @@ final class LocalWorldFiles {
         try (var zip = new ZipOutputStream(Files.newOutputStream(target))) {
             for (var entry : manifest.entries()) {
                 if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Export cancelled");
-                Path file = world.resolve(entry.path());
                 zip.putNextEntry(new ZipEntry(entry.path() + (entry.directory() ? "/" : "")));
                 if (!entry.directory()) {
+                    Path file = source.working() ? world.resolve(entry.path()) : SnapshotPayload.file(world, entry.path());
                     SnapshotFiles.requireDirectory(file.getParent());
                     digest.reset();
                     long size = 0;
@@ -222,19 +223,14 @@ final class LocalWorldFiles {
         Path staged = Files.createDirectory(target.getParent().resolve(".import-" + id));
         boolean moved = false;
         try {
-            Path world = staged.resolve("world");
-            if (directory) SnapshotFiles.copyWorld(source, world);
-            else extract(source, world);
-            SnapshotManifest manifest = SnapshotFiles.scan(world);
-            byte[] bytes = manifest.encode();
-            Files.write(staged.resolve(SnapshotManifest.FILE_NAME), bytes, StandardOpenOption.CREATE_NEW);
-            try (var channel = java.nio.channels.FileChannel.open(staged.resolve(SnapshotManifest.FILE_NAME), StandardOpenOption.WRITE)) {
-                channel.force(true);
-            }
+            Path world = directory ? source : staged.resolve("world");
+            if (!directory) extract(source, world);
+            String hash = SnapshotPayload.pack(world, staged);
+            if (!directory) LocalWorldCleanup.deleteTree(world);
             SnapshotFiles.forceDirectory(staged);
             Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE);
             moved = true;
-            store.cacheImported(id, SnapshotManifest.hash(bytes));
+            store.cacheImported(id, hash);
             store.cleanupAfterImport();
         } catch (IllegalArgumentException failure) {
             throw new IOException("Invalid world snapshot", failure);

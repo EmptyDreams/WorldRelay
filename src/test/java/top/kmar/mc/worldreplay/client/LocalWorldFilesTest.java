@@ -9,7 +9,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import top.kmar.mc.worldreplay.sync.RsyncMode;
 import top.kmar.worldrelay.snapshot.SnapshotFiles;
-import top.kmar.worldrelay.snapshot.SnapshotManifest;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -69,8 +69,9 @@ class LocalWorldFilesTest {
         var store = store("https://relay:443", world);
         LocalWorldFiles.importSnapshot(store, source("export-cache"));
         var cache = requireCache(store);
-        Path partial = Files.createDirectory(store.transfer(7, "download").resolve("world"));
-        Files.writeString(partial.resolve("level.dat"), "incomplete-download");
+        Path unfinished = SnapshotPayload.file(store.transfer(7, "download"), "level.dat");
+        Files.createDirectories(unfinished.getParent());
+        Files.writeString(unfinished, "incomplete-download");
         Path archive = game.resolve("exports/共享世界.zip");
         LocalWorldFiles.exportSnapshot(store, archive, false);
         try (var zip = new java.util.zip.ZipFile(archive.toFile())) {
@@ -127,7 +128,7 @@ class LocalWorldFilesTest {
         assertEquals("original-file", Files.readString(archive));
         LocalWorldFiles.exportSnapshot(store, archive, true);
         byte[] complete = Files.readAllBytes(archive);
-        Files.writeString(requireCache(store).payload().resolve("world/level.dat"), "corrupt-cache");
+        Files.writeString(SnapshotPayload.file(requireCache(store).payload(), "level.dat"), "corrupt-cache");
         assertThrows(IOException.class, () -> LocalWorldFiles.exportSnapshot(store, archive, true));
         assertArrayEquals(complete, Files.readAllBytes(archive));
         try (var paths = Files.list(game)) {
@@ -164,12 +165,13 @@ class LocalWorldFilesTest {
         assertTrue(cache.imported());
         assertNull(store.read());
         assertFalse(Files.exists(previous.payload()));
-        assertEquals("new-cache", Files.readString(cache.payload().resolve("world/level.dat")));
-        assertEquals("mod-data", Files.readString(cache.payload().resolve("world/dimensions/example/moon/data/地图.dat")));
-        assertTrue(Files.isDirectory(cache.payload().resolve("world/empty")));
-        assertFalse(Files.exists(cache.payload().resolve("world/session.lock")));
+        assertEquals("new-cache", Files.readString(SnapshotPayload.file(cache.payload(), "level.dat")));
+        assertEquals("mod-data", Files.readString(SnapshotPayload.file(cache.payload(), "dimensions/example/moon/data/地图.dat")));
+        assertTrue(SnapshotPayload.verify(cache.payload(), cache.hash()).entries().stream()
+            .anyMatch(entry -> entry.directory() && entry.path().equals("empty")));
+        assertFalse(Files.exists(SnapshotPayload.file(cache.payload(), "session.lock")));
         assertTrue(Files.exists(fresh.resolve("level.dat")));
-        SnapshotFiles.verify(cache.payload().resolve("world"), SnapshotManifest.read(cache.payload().resolve("manifest.bin"), cache.hash()));
+        assertTrue(SnapshotPayload.hasFiles(cache.payload()));
     }
 
     /** 已提交会话的旧上传缓存不能覆盖后来手动导入的新缓存。 */
@@ -177,17 +179,15 @@ class LocalWorldFilesTest {
     void committedSessionCleanupKeepsNewlyImportedCache() throws Exception {
         var store = store("https://relay:443", world);
         Path payload = store.transfer(7, "upload");
-        SnapshotFiles.copyWorld(source("committed"), payload.resolve("world"));
-        byte[] manifest = SnapshotFiles.scan(payload.resolve("world")).encode();
-        Files.write(payload.resolve("manifest.bin"), manifest);
-        var committed = session(LocalWorldSession.Stage.COMMITTED).uploading(id(), SnapshotManifest.hash(manifest))
+        String hash = SnapshotPayload.pack(source("committed"), payload);
+        var committed = session(LocalWorldSession.Stage.COMMITTED).uploading(id(), hash)
             .with(LocalWorldSession.Stage.COMMITTED, "world");
         store.write(committed);
         store.cache(committed, "upload", committed.manifestHash());
         LocalWorldFiles.importSnapshot(store, source("imported"));
         store.cleanupAfterCheckpoint();
         assertTrue(requireCache(store).imported());
-        assertEquals("imported", Files.readString(requireCache(store).payload().resolve("world/level.dat")));
+        assertEquals("imported", Files.readString(SnapshotPayload.file(requireCache(store).payload(), "level.dat")));
         assertFalse(Files.exists(payload));
         assertEquals(committed, store.read());
     }
@@ -203,7 +203,7 @@ class LocalWorldFilesTest {
                 entry(output, prefix + "data/地图.dat", "map");
             }
             LocalWorldFiles.importSnapshot(store, zip);
-            assertEquals("map", Files.readString(requireCache(store).payload().resolve("world/data/地图.dat")));
+            assertEquals("map", Files.readString(SnapshotPayload.file(requireCache(store).payload(), "data/地图.dat")));
         }
         var expected = requireCache(store);
         for (String name : new String[]{"../escape", "/absolute", "other/level.dat"}) {
@@ -258,7 +258,7 @@ class LocalWorldFilesTest {
         Files.write(archive, packed);
         assertThrows(IOException.class, () -> LocalWorldFiles.importSnapshot(store, archive));
         assertEquals(expected, requireCache(store));
-        assertEquals("previous", Files.readString(expected.payload().resolve("world/level.dat")));
+        assertEquals("previous", Files.readString(SnapshotPayload.file(expected.payload(), "level.dat")));
     }
 
     /** 删除需额外确认未上传进度，确认后彻底清除该世界数据，其他世界和原始导入文件保持不变。 */
@@ -269,7 +269,7 @@ class LocalWorldFilesTest {
         LocalWorldFiles.importSnapshot(store, original);
         Path working = store.saves(7).resolve("world");
         SnapshotFiles.copyWorld(source("unuploaded"), working);
-        Files.writeString(store.temporary().resolve("leftover"), "temporary");
+        Files.writeString(Files.createDirectories(store.root().resolve("tmp")).resolve("leftover"), "temporary");
         Files.writeString(store.transfer(7, "upload").resolve("partial"), "upload");
         store.write(session(LocalWorldSession.Stage.STOPPED));
         var other = store("https://relay:443", id());
@@ -323,7 +323,7 @@ class LocalWorldFilesTest {
         LocalWorldFiles.importSnapshot(store, source("second-cache"));
         assertEquals("unrecorded-progress", Files.readString(working.resolve("level.dat")));
         assertEquals("unrecorded-upload", Files.readString(upload));
-        assertEquals("second-cache", Files.readString(requireCache(store).payload().resolve("world/level.dat")));
+        assertEquals("second-cache", Files.readString(SnapshotPayload.file(requireCache(store).payload(), "level.dat")));
     }
 
     /** 导入的缓存仍需取得服务器下载授权；匹配权威摘要才可复用，过期缓存不能绕过增量同步。 */
@@ -335,8 +335,9 @@ class LocalWorldFilesTest {
         var store = store(settings.serverUri().toString(), world);
         var session = session(LocalWorldSession.Stage.DOWNLOADING);
         store.write(session);
-        Path partial = Files.createDirectory(store.transfer(7, "download").resolve("world"));
-        Files.writeString(partial.resolve("level.dat"), "previous-partial-download");
+        Path unfinished = SnapshotPayload.file(store.transfer(7, "download"), "level.dat");
+        Files.createDirectories(unfinished.getParent());
+        Files.writeString(unfinished, "previous-partial-download");
         LocalWorldFiles.importSnapshot(store, source("server-version"));
         var imported = requireCache(store);
         var requests = new AtomicInteger();
@@ -395,7 +396,7 @@ class LocalWorldFilesTest {
         try {
             assertThrows(IOException.class, () -> SharedWorldSync.download(game, settings, "Dev", session, store));
             assertFalse(Files.exists(store.saves(7).resolve("world")));
-            Path partial = store.transfer(7, "download").resolve("world/level.dat");
+            Path partial = SnapshotPayload.file(store.transfer(7, "download"), "level.dat");
             assertEquals("old-version", Files.readString(partial));
             Files.writeString(partial, "new-partial-download");
             assertThrows(IOException.class, () -> SharedWorldSync.download(game, settings, "Dev", session, store));

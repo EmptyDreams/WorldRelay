@@ -18,7 +18,20 @@ import java.util.Locale;
 
 /** 保存客户端连接和工具配置；玩家名始终读取当前账号，不写入配置。 */
 public record ClientConnectionSettings(String serverAddress, int serverPort, String token,
-                                       RsyncMode rsyncMode, String rsyncPath, String sshPath) {
+                                       RsyncMode rsyncMode, String rsyncPath, String sshPath, String temporaryDirectory) {
+
+    public ClientConnectionSettings(String serverAddress, int serverPort, String token,
+                                    RsyncMode rsyncMode, String rsyncPath, String sshPath) {
+        this(serverAddress, serverPort, token, rsyncMode, rsyncPath, sshPath, "");
+    }
+
+    public Path temporaryRoot(Path game) {
+        if (!temporaryDirectory.isBlank()) return Path.of(temporaryDirectory).normalize();
+        Path root = game.toAbsolutePath().normalize().getRoot();
+        // Unix 文件系统根目录通常不可写，使用当前用户目录。
+        if (java.io.File.separatorChar != '\\') root = Path.of(System.getProperty("user.home"));
+        return root.resolve(".worldrelay");
+    }
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     public static final int MAX_TOKEN_LENGTH = 4096;
@@ -32,6 +45,13 @@ public record ClientConnectionSettings(String serverAddress, int serverPort, Str
     public static ClientConnectionSettings fromInput(
         String domainInput, String portInput, String tokenInput,
         RsyncMode mode, String rsyncPathInput, String sshPathInput
+    ) {
+        return fromInput(domainInput, portInput, tokenInput, mode, rsyncPathInput, sshPathInput, "");
+    }
+
+    public static ClientConnectionSettings fromInput(
+        String domainInput, String portInput, String tokenInput,
+        RsyncMode mode, String rsyncPathInput, String sshPathInput, String temporaryInput
     ) {
         String address = domainInput.strip();
         if (address.isEmpty()) {
@@ -82,10 +102,12 @@ public record ClientConnectionSettings(String serverAddress, int serverPort, Str
         String rsyncPath = rsyncPathInput.strip();
         String sshPath = sshPathInput.strip();
         if (mode == RsyncMode.CUSTOM) {
-            rsyncPath = validateToolPath(rsyncPath, "rsync");
-            sshPath = validateToolPath(sshPath, "ssh");
+            rsyncPath = validateAbsolutePath(rsyncPath, "rsync");
+            sshPath = validateAbsolutePath(sshPath, "ssh");
         }
-        return new ClientConnectionSettings(protocol + "://" + domain, port, token, mode, rsyncPath, sshPath);
+        String temporary = temporaryInput.strip();
+        if (!temporary.isEmpty()) temporary = validateAbsolutePath(temporary, "temporary");
+        return new ClientConnectionSettings(protocol + "://" + domain, port, token, mode, rsyncPath, sshPath, temporary);
     }
 
     private static int validatePort(String input) {
@@ -100,7 +122,7 @@ public record ClientConnectionSettings(String serverAddress, int serverPort, Str
         return port;
     }
 
-    private static String validateToolPath(String value, String tool) {
+    private static String validateAbsolutePath(String value, String tool) {
         if (value.isEmpty()) {
             throw new ValidationException(tool + "_path_required");
         }
@@ -120,7 +142,7 @@ public record ClientConnectionSettings(String serverAddress, int serverPort, Str
 
     /** 网络层使用用户选择的协议，不自动降级或升级。 */
     public URI serverUri() {
-        var checked = fromInput(serverAddress, Integer.toString(serverPort), token, rsyncMode, rsyncPath, sshPath);
+        var checked = fromInput(serverAddress, Integer.toString(serverPort), token, rsyncMode, rsyncPath, sshPath, temporaryDirectory);
         return URI.create(checked.serverAddress + ":" + checked.serverPort);
     }
 
@@ -136,7 +158,8 @@ public record ClientConnectionSettings(String serverAddress, int serverPort, Str
             JsonObject json = GSON.fromJson(reader, JsonObject.class);
             return fromInput(json.get("serverAddress").getAsString(), json.get("serverPort").getAsString(),
                 json.get("token").getAsString(), RsyncMode.valueOf(json.get("rsyncMode").getAsString()),
-                json.get("rsyncPath").getAsString(), json.get("sshPath").getAsString());
+                json.get("rsyncPath").getAsString(), json.get("sshPath").getAsString(),
+                json.has("temporaryDirectory") ? json.get("temporaryDirectory").getAsString() : "");
         } catch (RuntimeException e) {
             // 解析异常可能包含原始配置内容，不将 token 放入异常链或日志。
             throw new IOException("Invalid WorldRelay client settings");
@@ -145,7 +168,7 @@ public record ClientConnectionSettings(String serverAddress, int serverPort, Str
 
     /** 在同目录写完临时文件后原子替换，失败时保留已有配置；调用方应在 IO 线程执行。 */
     public void save(Path file) throws IOException {
-        var checked = fromInput(serverAddress, Integer.toString(serverPort), token, rsyncMode, rsyncPath, sshPath);
+        var checked = fromInput(serverAddress, Integer.toString(serverPort), token, rsyncMode, rsyncPath, sshPath, temporaryDirectory);
         Path target = file.toAbsolutePath();
         Files.createDirectories(target.getParent());
         Path temporary = Files.createTempFile(target.getParent(), "worldrelay-client-", ".tmp");

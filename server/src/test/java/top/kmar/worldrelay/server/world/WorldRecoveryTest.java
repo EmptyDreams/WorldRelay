@@ -5,8 +5,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import top.kmar.worldrelay.server.protocol.HostEndpoint;
-import top.kmar.worldrelay.snapshot.SnapshotFiles;
-import top.kmar.worldrelay.snapshot.SnapshotManifest;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -51,13 +50,10 @@ class WorldRecoveryTest {
             store.stop(fixture.world(), owner, WorldStore.StopStage.BEGIN, null);
             store.prepareTransfer(fixture.world(), owner, 2L, true);
             Path candidate = store.candidateDirectory(fixture.world(), owner).resolve("payload");
-            Files.createDirectories(candidate.resolve("world"));
-            Files.writeString(candidate.resolve("world/level.dat"), "recovered-progress");
-            byte[] manifest = SnapshotFiles.scan(candidate.resolve("world")).encode();
-            Files.write(candidate.resolve("manifest.bin"), manifest);
-            assertEquals(3, store.publishSnapshot(fixture.world(), owner, 2L, id(), SnapshotManifest.hash(manifest), candidate));
+            String savedHash = BackupTestWorld.level(candidate, "recovered-progress");
+            assertEquals(3, store.publishSnapshot(fixture.world(), owner, 2L, id(), savedHash, candidate));
             assertEquals("FREE", store.list().getFirst().status());
-            assertEquals("second-world", Files.readString(fixture.snapshot(fixture.second()).resolve("world/level.dat")));
+            assertEquals("second-world", Files.readString(SnapshotPayload.file(fixture.snapshot(fixture.second()), "level.dat")));
         }
     }
 

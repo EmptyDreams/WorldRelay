@@ -8,6 +8,7 @@ import java.nio.channels.SeekableByteChannel;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributeView;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
 import java.util.*;
 
 /** 不跟随链接，不复用硬链接。所有大型读写由调用方放到后台线程。 */
@@ -78,31 +79,33 @@ public final class SnapshotFiles {
      * Linux 使用目录句柄遍历，防止验证后父目录被替换为符号链接。
      */
     public static void copyIsolated(Path source, Path target, boolean requireSecureTraversal) throws IOException {
-        copyIsolated(source, target, requireSecureTraversal, false);
+        copyIsolated(source, target, requireSecureTraversal, false, null);
     }
 
     /** 复制停服后的完整世界；根目录的 Minecraft 进程锁不能被读取或传给下一任房主。 */
     @SuppressWarnings("unused") // 由客户端调用；共享源码在 server 模块中也会独立编译。
     public static void copyWorld(Path source, Path target) throws IOException {
-        copyIsolated(source, target, false, true);
+        copyIsolated(source, target, false, true, null);
     }
 
-    private static void copyIsolated(Path source, Path target, boolean requireSecureTraversal, boolean skipSessionLock) throws IOException {
+    static void copyIsolated(Path source, Path target, boolean requireSecureTraversal, boolean skipSessionLock,
+                             SnapshotPayload.Writer flat) throws IOException {
         requireDirectory(source);
         Files.createDirectory(target);
         long[] quota = {0, 0};
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(source)) {
             if (stream instanceof SecureDirectoryStream<Path> secure) {
-                secureCopy(secure, target, quota, skipSessionLock);
+                secureCopy(secure, target, quota, skipSessionLock, flat);
             } else {
                 if (requireSecureTraversal) throw new IOException("Secure directory traversal is unavailable");
-                ordinaryCopy(source, target, quota, skipSessionLock);
+                ordinaryCopy(source, target, quota, skipSessionLock, flat);
             }
         }
         forceDirectory(target);
     }
 
-    private static void secureCopy(SecureDirectoryStream<Path> source, Path target, long[] quota, boolean skipSessionLock) throws IOException {
+    private static void secureCopy(SecureDirectoryStream<Path> source, Path target, long[] quota, boolean skipSessionLock,
+                                     SnapshotPayload.Writer flat) throws IOException {
         for (Path item : source) {
             Path name = item.getFileName();
             if (skipSessionLock && name.toString().equals("session.lock")) continue;
@@ -111,21 +114,24 @@ public final class SnapshotFiles {
             count(attributes, quota);
             Path destination = target.resolve(name.toString());
             if (attributes.isDirectory()) {
-                Files.createDirectory(destination);
+                if (flat == null) Files.createDirectory(destination);
+                else flat.directory(destination);
                 try (SecureDirectoryStream<Path> child = source.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS)) {
-                    secureCopy(child, destination, quota, false);
+                    secureCopy(child, destination, quota, false, flat);
                 }
-                forceDirectory(destination);
+                if (flat == null) forceDirectory(destination);
             } else {
                 if (!attributes.isRegularFile()) throw new IOException("Nonregular transfer file");
                 try (SeekableByteChannel input = source.newByteChannel(name, Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
-                    copyFile(input, destination, attributes.size());
+                    if (flat == null) copyFile(input, destination, attributes.size(), null);
+                    else flat.file(destination, input, attributes.size());
                 }
             }
         }
     }
 
-    private static void ordinaryCopy(Path source, Path target, long[] quota, boolean skipSessionLock) throws IOException {
+    private static void ordinaryCopy(Path source, Path target, long[] quota, boolean skipSessionLock,
+                                     SnapshotPayload.Writer flat) throws IOException {
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(source)) {
             for (Path item : stream) {
                 if (skipSessionLock && item.getFileName().toString().equals("session.lock")) continue;
@@ -134,20 +140,22 @@ public final class SnapshotFiles {
                 count(attributes, quota);
                 Path destination = target.resolve(item.getFileName().toString());
                 if (attributes.isDirectory()) {
-                    Files.createDirectory(destination);
-                    ordinaryCopy(item, destination, quota, false);
-                    forceDirectory(destination);
+                    if (flat == null) Files.createDirectory(destination);
+                    else flat.directory(destination);
+                    ordinaryCopy(item, destination, quota, false, flat);
+                    if (flat == null) forceDirectory(destination);
                 } else {
                     if (!attributes.isRegularFile()) throw new IOException("Nonregular transfer file");
                     try (var input = Files.newByteChannel(item, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
-                        copyFile(input, destination, attributes.size());
+                        if (flat == null) copyFile(input, destination, attributes.size(), null);
+                        else flat.file(destination, input, attributes.size());
                     }
                 }
             }
         }
     }
 
-    private static void copyFile(SeekableByteChannel input, Path target, long size) throws IOException {
+    static void copyFile(SeekableByteChannel input, Path target, long size, MessageDigest digest) throws IOException {
         try (FileChannel output = FileChannel.open(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
             ByteBuffer buffer = ByteBuffer.allocate(65536);
             long copied = 0;
@@ -155,6 +163,7 @@ public final class SnapshotFiles {
                 checkInterrupted();
                 copied += buffer.position();
                 if (copied > size) throw new IOException("Transfer file changed while sealing");
+                if (digest != null) digest.update(buffer.array(), 0, buffer.position());
                 buffer.flip();
                 while (buffer.hasRemaining()) {
                     // 缓冲区位置决定是否继续写入。
@@ -169,8 +178,8 @@ public final class SnapshotFiles {
 
     private static void count(BasicFileAttributes attributes, long[] quota) throws IOException {
         checkInterrupted();
-        if (++quota[0] > SnapshotManifest.MAX_ENTRIES + 4L) throw new IOException("Too many transfer entries");
-        quota[1] += attributes.size();
+        if (++quota[0] > SnapshotPayload.MAX_TRANSFER_ENTRIES) throw new IOException("Too many transfer entries");
+        if (!attributes.isDirectory()) quota[1] = Math.addExact(quota[1], attributes.size());
         if (quota[1] > SnapshotManifest.MAX_BYTES + SnapshotManifest.MAX_MANIFEST_BYTES) throw new IOException("Transfer exceeds quota");
     }
 

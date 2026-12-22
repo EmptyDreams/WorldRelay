@@ -1,5 +1,6 @@
 package top.kmar.worldrelay.server.world;
 
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -246,7 +247,7 @@ class ManagementHttpTest {
                 call(client, service.apiAddress().getPort(), "worlds/heartbeat", owner, auth, 404);
                 assertFalse(Files.exists(data.directory()));
                 Path archive = data.root().resolve(".deleted-" + data.world() + "-" + deletion.get("deleteId"));
-                assertEquals("first-world", Files.readString(archive.resolve("snapshots").resolve(data.first()).resolve("world/level.dat")));
+                assertEquals("first-world", Files.readString(SnapshotPayload.file(archive.resolve("snapshots").resolve(data.first()), "level.dat")));
             }
             try (var service = new WorldRelayService(config())) {
                 service.start();
@@ -273,6 +274,7 @@ class ManagementHttpTest {
                 var transfer = new HashMap<>(owner);
                 transfer.put("baseVersion", 2);
                 transfer.put("uploadId", BackupTestWorld.id());
+                transfer.put("layout", "flat-v1");
                 var ticket = call(client, api, "worlds/upload", transfer, auth, 200);
                 assertTrue(Files.readString(config().ssh().authorizedKeysFile()).contains((String) ticket.get("transferId")));
                 call(client, admin, "users/disable", Map.of("username", "Dev"), null, 200);

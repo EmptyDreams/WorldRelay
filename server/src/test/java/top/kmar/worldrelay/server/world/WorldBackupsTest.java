@@ -1,5 +1,6 @@
 package top.kmar.worldrelay.server.world;
 
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -45,15 +46,16 @@ class WorldBackupsTest {
             assertEquals(3, result.epoch());
             assertEquals(2, result.previousVersion());
             assertTrue(backups.list(data.world()).contains("\"current\":true,\"restoredFromVersion\":1"));
-            assertEquals("first-world", Files.readString(data.snapshot(result.restoreId()).resolve("world/level.dat")));
-            assertEquals("first-world-train", Files.readString(data.snapshot(result.restoreId()).resolve("world/mod-data/train.dat")));
-            assertTrue(Files.isDirectory(data.snapshot(result.restoreId()).resolve("world/mod-data/empty")));
+            assertEquals("first-world", Files.readString(SnapshotPayload.file(data.snapshot(result.restoreId()), "level.dat")));
+            assertEquals("first-world-train", Files.readString(SnapshotPayload.file(data.snapshot(result.restoreId()), "mod-data/train.dat")));
+            assertTrue(SnapshotPayload.verify(data.snapshot(result.restoreId()), request.manifestHash()).entries().stream()
+                .anyMatch(entry -> entry.directory() && entry.path().equals("mod-data/empty")));
             assertEquals(result, backups.restore(request));
             var metadata = WorldMetadata.parse(Files.readString(data.metadata()));
             assertEquals(1L, metadata.commits().getLast().restoredFromVersion());
             assertEquals("local-admin", metadata.commits().getLast().owner().username());
-            Files.writeString(data.snapshot(data.first()).resolve("world/level.dat"), "later-source-writer");
-            assertEquals("first-world", Files.readString(data.snapshot(result.restoreId()).resolve("world/level.dat")));
+            Files.writeString(SnapshotPayload.file(data.snapshot(data.first()), "level.dat"), "later-source-writer");
+            assertEquals("first-world", Files.readString(SnapshotPayload.file(data.snapshot(result.restoreId()), "level.dat")));
         }
         try (var store = WorldStore.open(data.root()); var retention = retention(store)) {
             var nextOwner = BackupTestWorld.acquire(store, data.world());
@@ -121,7 +123,7 @@ class WorldBackupsTest {
         try (var store = WorldStore.open(data.root()); var retention = retention(store)) {
             var backups = new WorldBackups(store, retention);
             var request = backups.preview(data.world(), 1);
-            Path file = data.snapshot(data.first()).resolve("world/mod-data/train.dat");
+            Path file = SnapshotPayload.file(data.snapshot(data.first()), "mod-data/train.dat");
             Files.writeString(file, "corrupt");
             assertThrows(IOException.class, () -> backups.restore(request));
             assertEquals("FREE", store.list().getFirst().status());

@@ -598,8 +598,7 @@ public final class SharedWorldCreation {
                     abandonPreparation();
                     Minecraft.getInstance().execute(() -> {
                         busy = false;
-                        String message = failure instanceof SshUnavailableException ? "ssh_unavailable"
-                            : start.confirmed() ? "download_failed" : "preparation_failed";
+                        String message = transferError(failure, start.confirmed() ? "download_failed" : "preparation_failed");
                         show(parent, message, false, () -> join(parent, session.worldId(), ""));
                     });
                 }
@@ -666,35 +665,25 @@ public final class SharedWorldCreation {
             }
             checkpointCopy = copy;
             IO.execute(() -> {
-                boolean copied = false;
+                String hash = null;
                 try {
-                    SharedWorldCheckpoint.copy(worldDirectory, store.checkpoint(copy.epoch(), copy.id()));
-                    copied = true;
+                    hash = SharedWorldCheckpoint.copy(worldDirectory, store.checkpoint(copy.epoch(), copy.id()));
                 } catch (IOException | RuntimeException failure) {
                     checkpointError("capture_failed", failure);
                 } finally {
-                    boolean completed = copied;
+                    String completed = hash;
                     server.execute(() -> finishCheckpointCopy(copy, completed));
                 }
             });
         }
 
-        private void finishCheckpointCopy(CheckpointCopy copy, boolean success) {
+        private void finishCheckpointCopy(CheckpointCopy copy, String hash) {
             if (checkpointCopy != copy) return; // 停服流程已经恢复保存标志并安排清理。
             checkpointCopy = null;
             SharedWorldCheckpoint.restore(copy.saving());
             IO.execute(() -> {
-                if (!success || finishing || fenced) {
+                if (hash == null || finishing || fenced) {
                     discardCheckpointCopy(copy);
-                    checkpointBusy = false;
-                    return;
-                }
-                String hash;
-                try {
-                    hash = SharedWorldSync.writeManifest(store.checkpoint(copy.epoch(), copy.id()));
-                } catch (IOException | RuntimeException failure) {
-                    discardCheckpointCopy(copy);
-                    checkpointError("capture_failed", failure);
                     checkpointBusy = false;
                     return;
                 }
@@ -740,7 +729,7 @@ public final class SharedWorldCreation {
                     fenced = true;
                     if (tunnelHost != null) tunnelHost.close();
                     checkpointMessage("ownership_lost");
-                } else checkpointError(failure instanceof SshUnavailableException ? "ssh_unavailable" : "upload_failed", failure);
+                } else checkpointError(transferError(failure, "upload_failed"), failure);
             } finally {
                 checkpointProgress = null;
                 checkpointBusy = false;
@@ -762,6 +751,12 @@ public final class SharedWorldCreation {
             var confirmed = SharedWorldSync.confirmCheckpoint(settings, user, session);
             if (!Objects.equals(stopped.baseVersion(), confirmed.baseVersion())) throw new IOException("Checkpoint receipt is unresolved");
             persistCheckpoint(confirmed.withCheckpoint(null, confirmed.baseVersion()));
+        }
+
+        private static String transferError(Exception failure, String fallback) {
+            if (failure instanceof TransferWorkspace.Unavailable) return "temporary_unavailable";
+            if (failure instanceof SshUnavailableException) return "ssh_unavailable";
+            return fallback;
         }
 
         private void checkpointError(String message, Exception failure) {
@@ -837,7 +832,7 @@ public final class SharedWorldCreation {
                     WorldRelay.LOGGER.warn("Shared world upload did not complete; snapshot, ownership and retry identity are retained", failure);
                     Minecraft.getInstance().execute(() -> {
                         busy = false;
-                        finishMessage = failure instanceof SshUnavailableException ? "ssh_unavailable" : "upload_failed";
+                        finishMessage = transferError(failure, "upload_failed");
                         finishPending = false;
                         finishScreenShown = false;
                     });
@@ -1184,6 +1179,7 @@ public final class SharedWorldCreation {
         String message = creation.finishPending && !creation.start.confirmed() ? "saving_local" : creation.finishMessage;
         client.setScreen(new SharedWorldOperationScreen(creation.parent, message, creation.finishPending,
             creation.finishMessage.equals("upload_failed") || creation.finishMessage.equals("ssh_unavailable")
+                || creation.finishMessage.equals("temporary_unavailable")
                 ? creation::uploadStopped : null,
             creation.finishPending ? creation.uploadProgress : null));
     }

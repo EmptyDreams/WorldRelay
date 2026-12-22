@@ -1,5 +1,6 @@
 package top.kmar.worldrelay.server.world;
 
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import top.kmar.worldrelay.snapshot.SnapshotFiles;
@@ -38,7 +39,7 @@ class WorldAbandonmentTest {
             store.prepareTransfer(data.world(), old, 2L, true);
             candidate = store.candidateDirectory(data.world(), old).resolve("payload");
             SnapshotFiles.copyIsolated(data.snapshot(data.second()), candidate, false);
-            Files.writeString(candidate.resolve("world/level.dat"), "unuploaded-progress");
+            Files.writeString(SnapshotPayload.file(candidate, "level.dat"), "unuploaded-progress");
         }
         WorldAbandonment.Request request;
         WorldAbandonment.Result result;
@@ -53,8 +54,8 @@ class WorldAbandonmentTest {
             assertEquals(old.epoch() + 1, result.epoch());
             assertEquals(2L, result.committedVersion());
             assertEquals("FREE", store.list().getFirst().status());
-            assertEquals("second-world", Files.readString(data.snapshot(data.second()).resolve("world/level.dat")));
-            assertEquals("unuploaded-progress", Files.readString(candidate.resolve("world/level.dat")));
+            assertEquals("second-world", Files.readString(SnapshotPayload.file(data.snapshot(data.second()), "level.dat")));
+            assertEquals("unuploaded-progress", Files.readString(SnapshotPayload.file(candidate, "level.dat")));
             assertEquals("STALE_EPOCH", assertThrows(WorldAccessException.class, () -> store.heartbeat(data.world(), old, null)).code());
             assertThrows(WorldAccessException.class, () -> store.publishSnapshot(data.world(), old, 2L, BackupTestWorld.id(), "a".repeat(64), candidate));
             var metadata = WorldMetadata.parse(Files.readString(data.metadata()));

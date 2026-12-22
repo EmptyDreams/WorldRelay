@@ -1,5 +1,6 @@
 package top.kmar.worldrelay.server.world;
 
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -84,7 +85,7 @@ class LocalReuseTest {
             assertEquals("FREE", store.list().getFirst().status());
             var fresh = store.acquire(lost.data().world(), owner.username(), owner.deviceId(), id()).view();
             assertEquals(uploaded ? 3L : 2L, fresh.baseVersion());
-            assertEquals("second-world", Files.readString(lost.data().snapshot(lost.data().second()).resolve("world/level.dat")));
+            assertEquals("second-world", Files.readString(SnapshotPayload.file(lost.data().snapshot(lost.data().second()), "level.dat")));
         }
     }
 

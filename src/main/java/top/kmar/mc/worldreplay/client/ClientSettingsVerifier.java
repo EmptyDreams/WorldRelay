@@ -41,6 +41,14 @@ public final class ClientSettingsVerifier {
         HttpClient client, Duration timeout
     ) throws IOException {
         RsyncTools.validate(settings.rsyncMode(), settings.rsyncPath(), settings.sshPath());
+        if (!settings.temporaryDirectory().isEmpty()) {
+            Path game = file.toAbsolutePath().getParent().getParent();
+            try (var probe = TransferWorkspace.open(game, settings)) {
+                java.nio.file.Files.createFile(probe.root.resolve("test"));
+            } catch (IOException | RuntimeException e) {
+                throw new VerificationException("temporary_path_unavailable", e);
+            }
+        }
         String credentials = Base64.getEncoder().encodeToString(
             (playerName + ":" + settings.token()).getBytes(StandardCharsets.UTF_8));
         int status;

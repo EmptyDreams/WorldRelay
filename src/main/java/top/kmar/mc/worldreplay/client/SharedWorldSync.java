@@ -7,6 +7,7 @@ import top.kmar.mc.worldreplay.WorldRelay;
 import top.kmar.mc.worldreplay.sync.RsyncTools;
 import top.kmar.mc.worldreplay.sync.RsyncTransfer;
 import top.kmar.worldrelay.snapshot.SnapshotFiles;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 import top.kmar.worldrelay.snapshot.SnapshotManifest;
 import top.kmar.worldrelay.sync.RsyncCommand;
 
@@ -44,23 +45,19 @@ final class SharedWorldSync {
         boolean verified = false;
         progress.phase(VERIFYING);
         try {
-            var cached = SnapshotManifest.read(payload.resolve(SnapshotManifest.FILE_NAME), expected);
-            SnapshotFiles.verify(payload.resolve("world"), cached);
+            SnapshotPayload.verify(payload, expected);
             verified = true;
         } catch (IOException ignored) { /* 未下载完成的缓存必须经过 rsync 修复并重新校验。 */ }
-        if (!verified) run(game, settings, store, payload, ticket, false, progress);
+        if (!verified) run(game, settings, payload, ticket, false, expected, progress);
         progress.phase(VERIFYING);
-        SnapshotManifest manifest = SnapshotManifest.read(payload.resolve(SnapshotManifest.FILE_NAME), expected);
-        SnapshotFiles.verify(payload.resolve("world"), manifest);
         Path target = store.saves(session.epoch()).resolve(session.folder());
         if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
             // 只有从未允许 Minecraft 打开的 DOWNLOADING 阶段才允许复用这个已校验的目标。
-            SnapshotFiles.verify(target, manifest);
+            SnapshotFiles.verify(target, SnapshotPayload.verify(payload, expected));
         } else {
             Path temporary = Files.createTempDirectory(store.saves(session.epoch()), ".download-");
             Path copy = temporary.resolve("world");
-            SnapshotFiles.copyIsolated(payload.resolve("world"), copy, false);
-            SnapshotFiles.verify(copy, manifest);
+            SnapshotPayload.restore(payload, expected, copy);
             Files.move(copy, target, StandardCopyOption.ATOMIC_MOVE);
             Files.delete(temporary);
         }
@@ -77,37 +74,20 @@ final class SharedWorldSync {
         if (session.stage() == LocalWorldSession.Stage.UPLOADING) return session;
         if (session.stage() != LocalWorldSession.Stage.STOPPED) throw new IOException("World has not stopped safely");
         Path payload = store.transfer(session.epoch(), "upload");
-        Path world = payload.resolve("world");
-        if (Files.notExists(world, LinkOption.NOFOLLOW_LINKS)) {
+        // 先在同一卷封存整个目录，再发布到固定位置。重试始终复用已记录摘要的原副本。
+        Path manifestFile = payload.resolve(SnapshotManifest.FILE_NAME);
+        String hash;
+        if (Files.exists(manifestFile, LinkOption.NOFOLLOW_LINKS)) {
+            hash = SnapshotFiles.hashFile(manifestFile);
+            SnapshotPayload.verify(payload, hash);
+        } else {
             Path temporary = Files.createTempDirectory(payload.getParent(), ".upload-");
-            Path copy = temporary.resolve("world");
-            SnapshotFiles.copyWorld(store.saves(session.epoch()).resolve(session.folder()), copy);
-            Files.move(copy, world, StandardCopyOption.ATOMIC_MOVE);
-            Files.delete(temporary);
+            hash = SnapshotPayload.pack(store.saves(session.epoch()).resolve(session.folder()), temporary);
+            Files.delete(payload); // 仅移除 transfer() 刚创建的空目录。
+            Files.move(temporary, payload, StandardCopyOption.ATOMIC_MOVE);
+            SnapshotFiles.forceDirectory(payload.getParent());
         }
-        return session.uploading(UUID.randomUUID().toString(), writeManifest(payload));
-    }
-
-    static String writeManifest(Path payload) throws IOException {
-        SnapshotManifest manifest = SnapshotFiles.scan(payload.resolve("world"));
-        byte[] bytes = manifest.encode();
-        // manifest 是二进制，不能经字符串编码写回。
-        Path temporary = Files.createTempFile(payload, ".manifest-", ".tmp");
-        try {
-            try (var channel = java.nio.channels.FileChannel.open(temporary, StandardOpenOption.WRITE)) {
-                var buffer = java.nio.ByteBuffer.wrap(bytes);
-                while (buffer.hasRemaining()) {
-                    // 缓冲区位置用于继续处理部分写入。
-                    //noinspection ResultOfMethodCallIgnored
-                    channel.write(buffer);
-                }
-                channel.force(true);
-            }
-            Files.move(temporary, payload.resolve(SnapshotManifest.FILE_NAME), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } finally {
-            Files.deleteIfExists(temporary);
-        }
-        return SnapshotManifest.hash(bytes);
+        return session.uploading(UUID.randomUUID().toString(), hash);
     }
 
     static void upload(
@@ -128,7 +108,7 @@ final class SharedWorldSync {
             return;
         }
         WorldOwnershipClient.command(settings, user, session, "stop", "BEGIN");
-        transferUpload(game, settings, user, session, store, payload, session.uploadId(), session.manifestHash(), false, progress);
+        transferUpload(game, settings, user, session, payload, session.uploadId(), session.manifestHash(), false, progress);
         cacheSnapshot(store, session);
     }
 
@@ -152,18 +132,16 @@ final class SharedWorldSync {
         if (confirmed.checkpoint() == null) return confirmed;
         var pending = session.checkpoint();
         Path payload = store.checkpoint(session.epoch(), pending.uploadId());
-        long published = transferUpload(game, settings, user, session, store, payload, pending.uploadId(), pending.manifestHash(), true, progress);
+        long published = transferUpload(game, settings, user, session, payload, pending.uploadId(), pending.manifestHash(), true, progress);
         return session.withCheckpoint(null, published);
     }
 
     private static long transferUpload(Path game, ClientConnectionSettings settings, String user, LocalWorldSession session,
-                                       LocalWorldSessionStore store, Path payload, String id, String hash, boolean checkpoint,
+                                       Path payload, String id, String hash, boolean checkpoint,
                                        WorldTransferProgress progress) throws IOException {
         JsonObject ticket = request(settings, user, session, checkpoint ? "checkpoint-upload" : "upload", id, null);
         progress.phase(VERIFYING);
-        SnapshotManifest manifest = SnapshotManifest.read(payload.resolve(SnapshotManifest.FILE_NAME), hash);
-        SnapshotFiles.verify(payload.resolve("world"), manifest);
-        run(game, settings, store, payload, ticket, true, progress);
+        run(game, settings, payload, ticket, true, hash, progress);
         progress.phase(PUBLISHING);
         Long version = commitVersion(settings, user, session, checkpoint ? "checkpoint-commit" : "commit", id, hash);
         if (version == null) throw new IOException("Invalid commit receipt");
@@ -183,25 +161,20 @@ final class SharedWorldSync {
         try {
             cache = store.cache();
             if (cache == null || cache.payload().equals(payload)) return;
-            boolean existing = Files.exists(payload.resolve("world"), LinkOption.NOFOLLOW_LINKS);
+            boolean existing = SnapshotPayload.hasFiles(payload);
             if (existing && !cache.imported()) return;
             importedStamp = cache.payload().getFileName() + ":" + cache.hash();
             // 手动导入可替换旧的未完成下载；同一次导入只铺底一次，重试保留已经下载的新数据。
             if (existing && Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)
                 && Files.size(marker) <= 256 && Files.readString(marker).equals(importedStamp)) return;
-            var manifest = SnapshotManifest.read(cache.payload().resolve(SnapshotManifest.FILE_NAME), cache.hash());
-            SnapshotFiles.verify(cache.payload().resolve("world"), manifest);
+            SnapshotPayload.verify(cache.payload(), cache.hash());
         } catch (IOException ignored) {
             return;
         } // 失效缓存不影响权威存档，下次从服务器完整拉取。
         Path temporary = Files.createTempDirectory(payload.getParent(), ".cache-seed-");
-        Path world = temporary.resolve("world");
-        SnapshotFiles.copyIsolated(cache.payload().resolve("world"), world, false);
-        if (Files.exists(payload.resolve("world"), LinkOption.NOFOLLOW_LINKS)) {
-            Files.move(payload.resolve("world"), temporary.resolve("previous"), StandardCopyOption.ATOMIC_MOVE);
-        }
-        Files.move(world, payload.resolve("world"), StandardCopyOption.ATOMIC_MOVE);
-        Files.copy(cache.payload().resolve(SnapshotManifest.FILE_NAME), payload.resolve(SnapshotManifest.FILE_NAME), StandardCopyOption.REPLACE_EXISTING);
+        Path ready = temporary.resolve("ready");
+        SnapshotPayload.copyVerified(cache.payload(), cache.hash(), ready);
+        TransferWorkspace.installDownload(ready, payload);
         if (cache.imported()) LocalWorldSessionStore.atomicWrite(marker, importedStamp);
         LocalWorldCleanup.deleteTree(temporary);
     }
@@ -222,8 +195,8 @@ final class SharedWorldSync {
     }
 
     private static void run(
-        Path game, ClientConnectionSettings settings, LocalWorldSessionStore store, Path payload,
-        JsonObject ticket, boolean upload, WorldTransferProgress progress
+        Path game, ClientConnectionSettings settings, Path payload,
+        JsonObject ticket, boolean upload, String hash, WorldTransferProgress progress
     ) throws IOException {
         RsyncCommand command;
         try {
@@ -239,10 +212,37 @@ final class SharedWorldSync {
             throw new IOException("Invalid rsync command from server");
         }
         var credentials = new RsyncTransfer.Credentials(ClientJson.requiredString(ticket, "privateKey"), ClientJson.requiredString(ticket, "hostPublicKey"));
-        var tools = RsyncTools.prepare(game, settings.rsyncMode(), settings.rsyncPath(), settings.sshPath());
-        progress.phase(TRANSFERRING);
-        var result = RsyncTransfer.run(tools, command, credentials, payload, store.temporary(), progress::update);
-        WorldRelay.LOGGER.info("World save transfer completed: literalBytes={}, matchedBytes={}", result.literalBytes(), result.matchedBytes());
+        try (var work = TransferWorkspace.open(game, settings)) {
+            var tools = RsyncTools.prepare(work.root, settings.rsyncMode(), settings.rsyncPath(), settings.sshPath());
+            if (upload) {
+                SnapshotPayload.copyVerified(payload, hash, work.payload);
+            } else if (SnapshotPayload.hasFiles(payload)) {
+                SnapshotFiles.copyIsolated(payload, work.payload, false);
+            } else {
+                Files.createDirectory(work.payload);
+            }
+            progress.phase(TRANSFERRING);
+            RsyncTransfer.Result result;
+            try {
+                result = RsyncTransfer.run(tools, command, credentials, work.payload, work.root, progress::update);
+            } catch (IOException failure) {
+                // 仅保留隔离下载区内的部分数据，重试前必须重新校验，永远不能当作工作存档。
+                if (!upload && SnapshotPayload.hasFiles(work.payload)) {
+                    try {
+                        TransferWorkspace.installDownload(work.payload, payload);
+                    } catch (IOException cleanup) {
+                        failure.addSuppressed(cleanup);
+                    }
+                }
+                throw failure;
+            }
+            if (!upload) {
+                progress.phase(VERIFYING);
+                SnapshotPayload.verify(work.payload, hash);
+                TransferWorkspace.installDownload(work.payload, payload);
+            }
+            WorldRelay.LOGGER.info("World save transfer completed: literalBytes={}, matchedBytes={}", result.literalBytes(), result.matchedBytes());
+        }
     }
 
     private static JsonObject request(
@@ -253,6 +253,7 @@ final class SharedWorldSync {
         WorldOwnershipClient.addBase(body, session.baseVersion());
         body.addProperty("uploadId", id);
         if (hash != null) body.addProperty("manifestHash", hash);
+        else body.addProperty("layout", "flat-v1");
         long deadline = System.nanoTime() + TimeUnit.HOURS.toNanos(2);
         while (true) {
             try {

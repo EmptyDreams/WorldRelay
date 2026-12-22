@@ -2,6 +2,7 @@ package top.kmar.worldrelay.server.world;
 
 import top.kmar.worldrelay.server.json.JsonWriter;
 import top.kmar.worldrelay.snapshot.SnapshotFiles;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 import top.kmar.worldrelay.snapshot.SnapshotManifest;
 
 import java.io.IOException;
@@ -12,6 +13,24 @@ import java.util.*;
 
 /** 管理端恢复只复制已提交快照；失败保留原权威版本，成功以更高版本和任期原子发布。 */
 public final class WorldBackups {
+
+    /** 离线导出到全新目录，不触碰协调状态或修改备份。 */
+    public static void exportSnapshot(Path source, String hash, Path destination) throws IOException {
+        Path snapshot = source.toAbsolutePath().normalize();
+        Path target = destination.toAbsolutePath().normalize();
+        if (target.getParent() == null || target.startsWith(snapshot) || Files.exists(target, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Choose a new directory outside the snapshot");
+        SnapshotFiles.requireDirectory(target.getParent());
+        Path temporary = Files.createTempDirectory(target.getParent(), ".export-");
+        try {
+            Path world = temporary.resolve("world");
+            SnapshotPayload.restore(snapshot, hash, world);
+            Files.move(world, target);
+        } finally {
+            WorldRetention.deleteTree(temporary);
+        }
+    }
+
 
     private final WorldStore worlds;
     private final WorldRetention retention;
@@ -137,14 +156,7 @@ public final class WorldBackups {
                 retention.ensureSpace(worlds.directory(), bytes);
                 Path candidate = worlds.restoreCandidate(request);
                 SnapshotFiles.copyIsolated(source.directory(), candidate, false);
-                try (var entries = Files.list(candidate)) {
-                    if (!entries.map(path -> path.getFileName().toString()).sorted().toList().equals(List.of("manifest.bin", "world")))
-                        throw new IOException("Unexpected files in backup snapshot");
-                }
-                SnapshotManifest.read(candidate.resolve(SnapshotManifest.FILE_NAME), request.manifestHash());
-                if (Files.exists(candidate.resolve("world/session.lock"), LinkOption.NOFOLLOW_LINKS))
-                    throw new IOException("Backup contains a session lock");
-                SnapshotFiles.verify(candidate.resolve("world"), manifest);
+                SnapshotPayload.verify(candidate, request.manifestHash());
                 if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("Backup restore interrupted");
                 Result result = worlds.publishRestore(request, candidate);
                 System.getLogger(getClass().getName()).log(System.Logger.Level.INFO,

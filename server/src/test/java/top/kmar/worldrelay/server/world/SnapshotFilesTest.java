@@ -77,9 +77,9 @@ class SnapshotFilesTest {
         assertThrows(IOException.class, () -> SnapshotFiles.scan(source));
     }
 
-    /** 已发布的旧格式清单仍按原始摘要读取，并继续识别文件损坏及新增文件。 */
+    /** 旧格式清单即使摘要匹配也不能用于恢复。 */
     @Test
-    void readsPublishedLegacyManifestAndVerifiesItsFileSet() throws Exception {
+    void rejectsLegacyManifestEvenWithValidDigest() throws Exception {
         Path world = Files.createDirectory(root.resolve("legacy-world"));
         Path level = Files.writeString(world.resolve("level.dat"), "level");
         String fileHash = SnapshotFiles.hashFile(level);
@@ -95,8 +95,9 @@ class SnapshotFilesTest {
         }
         byte[] encoded = bytes.toByteArray();
         Path file = Files.write(root.resolve("manifest.bin"), encoded);
-        var manifest = SnapshotManifest.read(file, SnapshotManifest.hash(encoded));
-        assertEquals(List.of(new SnapshotManifest.Entry("level.dat", false, 5, fileHash)), manifest.entries());
+        assertThrows(IOException.class, () -> SnapshotManifest.read(file, SnapshotManifest.hash(encoded)));
+        var manifest = SnapshotFiles.scan(world);
+        Files.write(file, manifest.encode());
         SnapshotFiles.verify(world, manifest);
         Files.writeString(level, "other");
         assertThrows(IOException.class, () -> SnapshotFiles.verify(world, manifest));

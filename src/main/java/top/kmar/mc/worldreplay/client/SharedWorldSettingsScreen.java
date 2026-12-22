@@ -45,6 +45,7 @@ public final class SharedWorldSettingsScreen extends Screen {
     private RsyncMode rsyncModeDraft = RsyncMode.defaultMode();
     private String rsyncPathDraft = "";
     private String sshPathDraft = "";
+    private String temporaryDraft = "";
     private final List<RsyncMode> availableModes = RsyncMode.availableModes();
     private final Map<RsyncMode, Button> modeButtons = new EnumMap<>(RsyncMode.class);
     private boolean loadStarted;
@@ -66,6 +67,7 @@ public final class SharedWorldSettingsScreen extends Screen {
     private EditBox tokenField;
     private EditBox rsyncPathField;
     private EditBox sshPathField;
+    private EditBox temporaryField;
     private Button visibilityButton;
     private Button saveButton;
     private Button cancelButton;
@@ -111,8 +113,9 @@ public final class SharedWorldSettingsScreen extends Screen {
         });
         this.addRenderableWidget(this.portField);
 
+        int nameWidth = this.formWidth * 2 / 5;
         var playerNameField = new EditBox(this.font, this.formX, this.formY + ROW_HEIGHT + 10,
-            this.formWidth, 20, label("player_name"));
+            nameWidth, 20, label("player_name"));
         playerNameField.setMaxLength(64);
         playerNameField.setValue(client.getUser().getName());
         playerNameField.setEditable(false);
@@ -120,6 +123,19 @@ public final class SharedWorldSettingsScreen extends Screen {
         playerNameField.active = false;
         // 玩家名只读，不参与点击和键盘聚焦。
         this.addRenderableOnly(playerNameField);
+
+        this.temporaryField = new EditBox(this.font, this.formX + nameWidth + GAP, this.formY + ROW_HEIGHT + 10,
+            this.formWidth - nameWidth - GAP, 20, label("temporary_path"));
+        this.temporaryField.setMaxLength(ClientConnectionSettings.MAX_RSYNC_PATH_LENGTH);
+        var defaultPath = ClientConnectionSettings.defaults().temporaryRoot(client.gameDirectory.toPath());
+        this.temporaryField.setHint(Component.literal(defaultPath.toString()));
+        this.temporaryField.setTooltip(Tooltip.create(Component.translatable(PREFIX + "temporary_path_tooltip", defaultPath.toString())));
+        this.temporaryField.setValue(this.temporaryDraft);
+        this.temporaryField.setResponder(value -> {
+            this.temporaryDraft = value;
+            this.inputChanged();
+        });
+        this.addRenderableWidget(this.temporaryField);
 
         this.tokenField = new EditBox(this.font, this.formX, this.formY + ROW_HEIGHT * 2 + 10,
             this.formWidth - 56, 20, label("token")) {
@@ -247,7 +263,7 @@ public final class SharedWorldSettingsScreen extends Screen {
         String domain = this.domainDraft.strip();
         String address = domain.isEmpty() ? "" : this.protocolDraft + "://" + domain;
         return ClientConnectionSettings.fromInput(address, this.portDraft, this.tokenDraft,
-            this.rsyncModeDraft, this.rsyncPathDraft, this.sshPathDraft);
+            this.rsyncModeDraft, this.rsyncPathDraft, this.sshPathDraft, this.temporaryDraft);
     }
 
     private void inputChanged() {
@@ -267,6 +283,8 @@ public final class SharedWorldSettingsScreen extends Screen {
         this.domainField.setEditable(!busy);
         this.portField.setEditable(!busy);
         this.tokenField.setEditable(!busy);
+        this.temporaryField.setEditable(!busy);
+        this.temporaryField.active = !busy;
         this.rsyncPathField.visible = custom;
         this.sshPathField.visible = custom;
         this.rsyncPathField.setEditable(!busy && custom);
@@ -318,6 +336,7 @@ public final class SharedWorldSettingsScreen extends Screen {
                 this.rsyncModeDraft = settings.rsyncMode();
                 this.rsyncPathField.setValue(settings.rsyncPath());
                 this.sshPathField.setValue(settings.sshPath());
+                this.temporaryField.setValue(settings.temporaryDirectory());
             } else {
                 this.ioError = "error.load_failed";
             }
@@ -412,6 +431,7 @@ public final class SharedWorldSettingsScreen extends Screen {
         graphics.drawString(this.font, label("domain"), this.formX + PROTOCOL_WIDTH + GAP, this.formY, TEXT_COLOR);
         graphics.drawString(this.font, label("port"), this.formX + this.formWidth - PORT_WIDTH, this.formY, TEXT_COLOR);
         graphics.drawString(this.font, label("player_name"), this.formX, this.formY + ROW_HEIGHT, TEXT_COLOR);
+        graphics.drawString(this.font, label("temporary_path"), this.temporaryField.getX(), this.formY + ROW_HEIGHT, TEXT_COLOR);
         graphics.drawString(this.font, label("token"), this.formX, this.formY + ROW_HEIGHT * 2, TEXT_COLOR);
         graphics.drawString(this.font, Component.translatable(PREFIX + "rsync_mode", modeLabel(this.rsyncModeDraft)),
             this.formX, this.formY + ROW_HEIGHT * 3, TEXT_COLOR);
