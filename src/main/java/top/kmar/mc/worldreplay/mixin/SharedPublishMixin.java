@@ -2,6 +2,7 @@ package top.kmar.mc.worldreplay.mixin;
 
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.level.GameType;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
@@ -27,6 +28,12 @@ public abstract class SharedPublishMixin {
             var owner = server.getSingleplayerProfile();
             if (owner != null) server.setSingleplayerProfile(SharedWorldLoginPolicy.profile(owner, true));
         }
+    }
+
+    // 暂停菜单的手动开放也不能绕过启动确认。
+    @Inject(method = "publishServer", at = @At("HEAD"), cancellable = true)
+    private void worldrelay$waitForStart(GameType mode, boolean cheats, int port, CallbackInfoReturnable<Boolean> callback) {
+        if (SharedWorldCreation.awaitingStart((MinecraftServer) (Object) this)) callback.setReturnValue(false);
     }
 
     @ModifyArg(method = "publishServer", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/network/ServerConnectionListener;startTcpServerListener(Ljava/net/InetAddress;I)V"), index = 0)

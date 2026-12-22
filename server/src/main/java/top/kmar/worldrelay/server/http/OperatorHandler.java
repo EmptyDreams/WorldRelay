@@ -37,7 +37,7 @@ public final class OperatorHandler implements HttpHandler {
                 String world = AdminRequests.string(body, "worldId");
                 var owner = new WorldStore.Identity(exchange.getPrincipal().getUsername(), AdminRequests.string(body, "deviceId"),
                     AdminRequests.string(body, "sessionId"), AdminRequests.requiredNumber(body, "epoch"));
-                worlds.checkTunnelOwner(world, owner);
+                worlds.checkOperatorReader(world, owner);
                 long applied = AdminRequests.requiredNumber(body, "appliedRevision");
                 var policy = operators.snapshot();
                 if (applied < -1 || applied > policy.revision()) throw new IllegalArgumentException("Invalid applied revision");

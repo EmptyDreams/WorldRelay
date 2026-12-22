@@ -123,6 +123,45 @@ class WorldOwnershipHttpTest {
         assertTrue(response.headers().firstValue("X-Request-Id").isPresent());
     }
 
+    @Test
+    void reopeningRequiresOriginalIdentityAndReturnsOneNewReservation() throws Exception {
+        try (var client = HttpClient.newHttpClient(); var service = new WorldRelayService(config())) {
+            service.start();
+            var reservation = send(client, post(service, "reserve", acquireFields(world, device, request), auth));
+            String old = field(reservation.body(), "sessionId");
+            String identity = identity(world, device, old);
+            String reopen = identity + ",\"baseVersion\":null";
+            error(send(client, post(service, "reopen", identity, auth)), 400, "INVALID_OWNERSHIP_REQUEST");
+            error(send(client, post(service, "reopen", reopen, guestAuth)), 403, "OWNER_MISMATCH");
+            var next = send(client, post(service, "reopen", reopen, auth));
+            assertEquals(200, next.statusCode(), next.body());
+            assertEquals("RESERVED", field(next.body(), "phase"));
+            assertNotEquals(old, field(next.body(), "sessionId"));
+            assertEquals(next.body(), send(client, post(service, "reopen", reopen, auth)).body());
+        }
+    }
+
+    @Test
+    void reservationCannotPublishBeforeAuthenticatedStartConfirmation() throws Exception {
+        try (var client = HttpClient.newHttpClient(); var service = new WorldRelayService(config())) {
+            service.start();
+            var reservation = send(client, post(service, "reserve", acquireFields(world, device, request), auth));
+            assertEquals(201, reservation.statusCode());
+            String identity = identity(world, device, field(reservation.body(), "sessionId"));
+            String synced = identity + ",\"stage\":\"SAVE_SYNCED\",\"baseVersion\":null";
+            String confirmed = identity + ",\"stage\":\"START_CONFIRMED\",\"baseVersion\":null";
+            assertEquals("TRIAL", field(send(client, post(service, "ready", synced, auth)).body(), "phase"));
+            assertEquals("TRIAL", field(send(client, post(service, "inspect", identity, auth)).body(), "phase"));
+            assertEquals(200, send(client, post(service, "operators", identity + ",\"appliedRevision\":-1", auth)).statusCode());
+            String ticket = identity + ",\"role\":\"host\"";
+            error(send(client, post(service, "tunnel-ticket", ticket, auth)), 409, "INVALID_PHASE");
+            error(send(client, post(service, "ready", confirmed, guestAuth)), 403, "OWNER_MISMATCH");
+            assertEquals("STARTING", field(send(client, post(service, "ready", confirmed, auth)).body(), "phase"));
+            assertEquals("STARTING", field(send(client, post(service, "inspect", identity, auth)).body(), "phase"));
+            assertEquals(200, send(client, post(service, "tunnel-ticket", ticket, auth)).statusCode());
+        }
+    }
+
     /**
      * 通过真实 HTTP 请求验证获取、心跳及两阶段 ready／stop，端点仅在 PORT_OPENED 后公布，BEGIN 后立即撤下。
      * 同时验证获取重试、访客越权和乱序阶段处理；上传完成及重启均保留原会话和所有权，公共列表不泄露会话标识。

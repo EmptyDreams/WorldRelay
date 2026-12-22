@@ -41,6 +41,30 @@ class WorldOwnershipClientTest {
             + "\"committedVersion\":null,\"heartbeatIntervalSeconds\":10,\"heartbeatTimeoutSeconds\":30}";
     }
 
+    @Test
+    void reopeningRetainsConfirmedWorkButReplacesUnconfirmedWork() throws Exception {
+        var original = acquiring().owned(WorldOwnershipClient.parse(response())).with(LocalWorldSession.Stage.STARTED, "old");
+        var confirmed = WorldOwnershipClient.parse(response().replace("PREPARING", "STARTING"));
+        assertSame(original, confirmed.reopenedSession(original));
+        String nextId = UUID.randomUUID().toString();
+        String reply = response().replace("PREPARING", "RESERVED").replace(sessionId, nextId)
+            .replace("\"epoch\":1", "\"epoch\":3");
+        var next = WorldOwnershipClient.parse(reply).reopenedSession(original);
+        assertEquals(LocalWorldSession.Stage.PREPARING, next.stage());
+        assertEquals(original.deviceId(), next.deviceId());
+        assertEquals(original.sessionId(), next.requestId());
+        assertEquals(nextId, next.sessionId());
+        assertEquals(3L, next.epoch());
+        assertNull(next.folder());
+        assertNull(next.localSource());
+        assertFalse(next.canResume());
+        for (var invalid : List.of(reply.replace(nextId, sessionId), reply.replace("RESERVED", "TRIAL"),
+            reply.replace("\"epoch\":3", "\"epoch\":1"), reply.replace("RESERVED", "STARTING"),
+            reply.replace(world, UUID.randomUUID().toString()))) {
+            assertThrows(IOException.class, () -> WorldOwnershipClient.parse(invalid).reopenedSession(original));
+        }
+    }
+
     /** 获取所有权响应提供创建时固定的登录模式，供房主初始化内置服务器使用。 */
     @Test
     void readsFixedLoginModeFromAcquiredOwnership() throws Exception {
@@ -56,7 +80,7 @@ class WorldOwnershipClientTest {
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         List<JsonObject> acquisitions = new CopyOnWriteArrayList<>(), cancellations = new CopyOnWriteArrayList<>();
         AtomicInteger acquisitionCount = new AtomicInteger(), cancellationCount = new AtomicInteger();
-        server.createContext("/api/v1/worlds/acquire", exchange -> {
+        server.createContext("/api/v1/worlds/reserve", exchange -> {
             try (exchange) {
                 acquisitions.add(JsonParser.parseString(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject());
                 byte[] body = response().getBytes(StandardCharsets.UTF_8);
@@ -91,7 +115,7 @@ class WorldOwnershipClientTest {
     @Test
     void oversizedResponseIsRejected() throws Exception {
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/api/v1/worlds/acquire", exchange -> {
+        server.createContext("/api/v1/worlds/reserve", exchange -> {
             try (exchange) {
                 exchange.sendResponseHeaders(200, 70000);
                 exchange.getResponseBody().write(new byte[70000]);
@@ -110,7 +134,7 @@ class WorldOwnershipClientTest {
     void responseBodyStallTimesOut() throws Exception {
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         CountDownLatch finish = new CountDownLatch(1);
-        server.createContext("/api/v1/worlds/acquire", exchange -> {
+        server.createContext("/api/v1/worlds/reserve", exchange -> {
             try (exchange) {
                 exchange.sendResponseHeaders(200, 0);
                 exchange.getResponseBody().write('{');

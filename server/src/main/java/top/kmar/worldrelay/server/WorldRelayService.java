@@ -14,6 +14,9 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
 import java.util.Objects;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /** 统一管理双监听器与用户、世界存储锁；启动失败时整体回滚。 */
 public final class WorldRelayService implements AutoCloseable {
@@ -22,6 +25,7 @@ public final class WorldRelayService implements AutoCloseable {
     private UserStore users;
     private OperatorStore operators;
     private WorldStore worlds;
+    private ScheduledExecutorService reservations;
     private WorldRelayHttpServer api;
     private WorldRelayHttpServer registration;
     private TransferJobs transferJobs;
@@ -103,6 +107,8 @@ public final class WorldRelayService implements AutoCloseable {
                 next -> new BasicAuthenticationHandler(users, next));
             api.start();
             retention.start();
+            reservations = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("worldrelay-reservations").factory());
+            reservations.scheduleWithFixedDelay(worlds::expireReservations, 1, 1, TimeUnit.SECONDS);
         } catch (IOException | RuntimeException | Error failure) {
             try {
                 close();
@@ -140,6 +146,7 @@ public final class WorldRelayService implements AutoCloseable {
             return;
         }
         closed = true;
+        if (reservations != null) reservations.shutdown();
         try {
             closeListeners();
         } finally {

@@ -78,7 +78,7 @@ record WorldMetadata(String worldId, String name, String createdAt, State state,
             if (abandonId != null) {
                 WorldStore.validateId(abandonId);
                 WorldAbandonment.validate(epoch, committedVersion, phase, lastCommittedAt, reason);
-            } else if (committedVersion != null || lastCommittedAt != null || phase != null || reason != null) {
+            } else if (committedVersion != null || lastCommittedAt != null || phase != null && !phase.provisional() || reason != null) {
                 throw new IllegalArgumentException("Invalid cancellation audit fields");
             }
         }
@@ -167,7 +167,8 @@ record WorldMetadata(String worldId, String name, String createdAt, State state,
     }
 
     String toJson() {
-        int format = commits.stream().anyMatch(Commit::checkpoint) ? 10 : 9;
+        int format = state.phase.provisional() || cancellations.stream().anyMatch(c -> c.phase != null && c.phase.provisional())
+            ? 11 : commits.stream().anyMatch(Commit::checkpoint) ? 10 : 9;
         JsonWriter writer = new JsonWriter().beginObject().name("formatVersion")
             .value(format)
             .name("worldId").value(worldId).name("name").value(name).name("createdAt").value(createdAt)
@@ -205,6 +206,8 @@ record WorldMetadata(String worldId, String name, String createdAt, State state,
                 if (cancellation.lastCommittedAt == null) writer.nullValue();
                 else writer.value(cancellation.lastCommittedAt);
                 writer.name("phase").value(cancellation.phase.name()).name("reason").value(cancellation.reason);
+            } else if (cancellation.phase != null) {
+                writer.name("phase").value(cancellation.phase.name());
             }
             writer.endObject();
         }
@@ -281,10 +284,13 @@ record WorldMetadata(String worldId, String name, String createdAt, State state,
             if (format < 6 && commits.getFirst().version() != 1) throw new IllegalArgumentException("Incomplete legacy commit history");
             if (format == 8 && cancellations.stream().noneMatch(cancellation -> cancellation.abandonId != null))
                 throw new IllegalArgumentException("Missing abandonment audit");
-        } else if (format == 9 || format == 10) {
+        } else if (format >= 9 && format <= 11) {
             requireFields(fields, Set.of("formatVersion", "worldId", "name", "createdAt", "state", "cancellations", "commits", "allowOfflinePlayers"));
         } else throw new IllegalArgumentException("Unsupported world metadata version");
+        if (state == null) throw new IllegalArgumentException("Missing world state");
         if (format < 10 && commits.stream().anyMatch(Commit::checkpoint)) throw new IllegalArgumentException("Unexpected checkpoint history");
+        if (format < 11 && (state.phase.provisional() || cancellations.stream().anyMatch(c -> c.phase != null && c.phase.provisional())))
+            throw new IllegalArgumentException("Unexpected reservation state");
         return new WorldMetadata(id, name, createdAt, state, cancellations, commits, allowOfflinePlayers);
     }
 
@@ -356,6 +362,8 @@ record WorldMetadata(String worldId, String name, String createdAt, State state,
         if (abandonId != null) {
             expected.addAll(Set.of("abandonId", "actor", "committedVersion", "lastCommittedAt", "phase", "reason"));
             if (!"local-admin".equals(actor)) throw new IllegalArgumentException("Invalid abandonment actor");
+        } else if (phase != null) {
+            expected.add("phase");
         }
         requireFields(fields, expected);
         return new Cancellation(new Owner(username, device, session, request), epoch, at, abandonId, version, lastCommittedAt, phase, reason);

@@ -37,10 +37,28 @@ final class WorldOwnershipClient {
 
     }
 
-    private static final Set<String> PHASES = Set.of("PREPARING", "STARTING", "RUNNING", "STOPPING", "COMMITTING");
+    private static final Set<String> PHASES = Set.of("RESERVED", "TRIAL", "PREPARING", "STARTING", "RUNNING", "STOPPING", "COMMITTING");
 
     record View(String worldId, long epoch, String sessionId, String phase, boolean hasSave,
                 Long baseVersion, Long committedVersion, int heartbeatIntervalSeconds, boolean allowOfflinePlayers) {
+
+        boolean provisional() {
+            return phase.equals("RESERVED") || phase.equals("TRIAL");
+        }
+
+        LocalWorldSession reopenedSession(LocalWorldSession previous) throws IOException {
+            if (!provisional()) {
+                checkSession(previous);
+                return previous;
+            }
+            if (!phase.equals("RESERVED") || !worldId.equals(previous.worldId()) || epoch - 2 != previous.epoch()
+                || sessionId.equals(previous.sessionId()) || !Objects.equals(baseVersion, previous.baseVersion())) {
+                throw new IOException("Invalid replacement reservation");
+            }
+            // 与服务端约定用旧会话号重试新预约。清除旧工作目录及本地复用来源，从权威版本重新准备。
+            return new LocalWorldSession(worldId, previous.deviceId(), previous.sessionId(), sessionId, epoch,
+                LocalWorldSession.Stage.PREPARING, null, baseVersion, null, null);
+        }
 
         void checkSession(LocalWorldSession session) throws IOException {
             checkSession(session, false);
@@ -73,9 +91,16 @@ final class WorldOwnershipClient {
             body.addProperty("sourceEpoch", source.epoch());
             addBase(body, source.baseVersion());
         }
-        View view = parse(post(settings, user, "acquire", body, false));
+        // 旧服务不支持临时预约时明确失败，不能静默退回不可超时的正式获取。
+        View view = parse(post(settings, user, source == null ? "reserve" : "acquire", body, false));
         view.checkSession(session);
         return view;
+    }
+
+    static View reopen(ClientConnectionSettings settings, String user, LocalWorldSession session) throws IOException {
+        JsonObject body = identity(session);
+        addBase(body, session.baseVersion());
+        return parse(post(settings, user, "reopen", body, false));
     }
 
     static View command(
@@ -84,8 +109,10 @@ final class WorldOwnershipClient {
     ) throws IOException {
         JsonObject body = identity(session);
         if (stage != null) body.addProperty("stage", stage);
-        if ("SAVE_SYNCED".equals(stage) || "RESUME".equals(stage) || "UPLOAD_COMPLETE".equals(stage)) addBase(body, session.baseVersion());
-        String response = post(settings, user, action, body, false);
+        boolean confirming = "START_CONFIRMED".equals(stage);
+        if (confirming || "SAVE_SYNCED".equals(stage) || "RESUME".equals(stage) || "UPLOAD_COMPLETE".equals(stage))
+            addBase(body, session.baseVersion());
+        String response = post(settings, user, action, body, false, confirming ? 1500 : 10000);
         View view = parse(response);
         view.checkSession(session, action.equals("heartbeat") || action.equals("stop") && "BEGIN".equals(stage));
         return view;
@@ -140,17 +167,22 @@ final class WorldOwnershipClient {
         ClientConnectionSettings settings, String user, String action,
         JsonObject body, boolean noContent
     ) throws IOException {
+        return post(settings, user, action, body, noContent, 10000);
+    }
+
+    private static String post(ClientConnectionSettings settings, String user, String action,
+                               JsonObject body, boolean noContent, int timeoutMillis) throws IOException {
         try (var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
             .followRedirects(HttpClient.Redirect.NEVER).build()) {
             String credentials = Base64.getEncoder().encodeToString((user + ":" + settings.token()).getBytes(StandardCharsets.UTF_8));
             var request = HttpRequest.newBuilder(settings.serverUri().resolve("/api/v1/worlds/" + action))
-                .timeout(Duration.ofSeconds(10)).header("Authorization", "Basic " + credentials)
+                .timeout(Duration.ofMillis(timeoutMillis)).header("Authorization", "Basic " + credentials)
                 .header("Content-Type", "application/json").header("Accept", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8)).build();
             var pending = client.sendAsync(request, info -> new BoundedBody());
             try {
                 // 覆盖完整响应体；ofInputStream 的 send 返回后，普通 read 没有请求超时保护。
-                var response = pending.get(10, TimeUnit.SECONDS);
+                var response = pending.get(timeoutMillis, TimeUnit.MILLISECONDS);
                 byte[] bytes = response.body();
                 int status = response.statusCode();
                 if (noContent ? status != 204 : status != 200 && status != 201 && status != 202) {

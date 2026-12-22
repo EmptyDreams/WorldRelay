@@ -50,6 +50,131 @@ class WorldOwnershipTest {
         assertEquals(code, assertThrows(WorldAccessException.class, operation).code());
     }
 
+    @Test
+    void expiredTrialRejectsLateConfirmationAndKeepsAuthoritativeSave() throws Exception {
+        var data = BackupTestWorld.create(directory);
+        String world = data.world();
+        try (var store = open()) {
+            var reservation = store.reserve(world, "房主", device, request).view();
+            var owner = identity(reservation);
+            assertEquals(WorldPhase.RESERVED, reservation.phase());
+            var source = store.prepareTransfer(world, owner, 2L, false);
+            error("INVALID_PHASE", () -> store.ready(world, owner, WorldStore.ReadyStage.START_CONFIRMED, 2L, null));
+            time.addAndGet(25_000_000_000L);
+            assertEquals(WorldPhase.TRIAL, store.ready(world, owner, SAVE_SYNCED, 2L, null).phase());
+            store.checkOperatorReader(world, owner);
+            error("INVALID_PHASE", () -> store.checkTunnelOwner(world, owner));
+            error("HOST_UNAVAILABLE", () -> store.joinTunnelOwner(world));
+            error("INVALID_PHASE", () -> store.ready(world, owner, PORT_OPENED, null, endpoint));
+            error("START_UNCONFIRMED", () -> store.ready(world, owner, WorldStore.ReadyStage.RESUME, 2L, null));
+            error("START_UNCONFIRMED", () -> store.stop(world, owner, BEGIN, null));
+            error("INVALID_PHASE", () -> store.prepareTransfer(world, owner, 2L, true));
+            time.addAndGet(25_000_000_000L);
+            assertEquals(WorldPhase.TRIAL, store.heartbeat(world, owner, null).phase());
+            time.addAndGet(29_000_000_000L);
+            assertEquals(WorldPhase.TRIAL, store.inspect(world, owner).phase());
+            time.addAndGet(1_000_000_000L);
+            error("STALE_EPOCH", () -> store.ready(world, owner, WorldStore.ReadyStage.START_CONFIRMED, 2L, null));
+            error("STALE_EPOCH", () -> store.heartbeat(world, owner, null));
+            error("ACQUISITION_CANCELLED", () -> store.reserve(world, "房主", device, request));
+            assertFalse(store.canReuseLocal(world, "房主", device, owner.epoch(), 2L));
+            assertEquals("FREE", store.list().getFirst().status());
+            var next = store.reserve(world, "房主", device, id()).view();
+            assertEquals(owner.epoch() + 2, next.epoch());
+            assertEquals(source, store.prepareTransfer(world, identity(next), 2L, false));
+            store.cancelCreation(world, identity(next));
+            assertEquals(2L, store.reserve(world, "访客", id(), id()).view().baseVersion());
+        }
+        try (var store = open()) {
+            time.addAndGet(30_000_000_000L);
+            assertEquals("FREE", store.list().getFirst().status());
+            assertEquals(2L, store.reserve(world, "访客", id(), id()).view().baseVersion());
+        }
+    }
+
+    @Test
+    void reopenReplacesOnlyTheOriginalTrialAndReplaysAcrossRestart() throws Exception {
+        String world = BackupTestWorld.create(directory).world();
+        WorldStore.Identity old;
+        OwnershipView next;
+        try (var store = open()) {
+            old = identity(store.reserve(world, "房主", device, request).view());
+            store.ready(world, old, SAVE_SYNCED, 2L, null);
+            var wrongDevice = new WorldStore.Identity("房主", id(), old.sessionId(), old.epoch());
+            var wrongSession = new WorldStore.Identity("房主", device, id(), old.epoch());
+            error("OWNER_MISMATCH", () -> store.reopen(world, wrongDevice, 2L));
+            error("SESSION_MISMATCH", () -> store.reopen(world, wrongSession, 2L));
+            error("BASE_VERSION_MISMATCH", () -> store.reopen(world, old, 1L));
+            time.addAndGet(29_000_000_000L);
+            next = store.reopen(world, old, 2L);
+            assertEquals(WorldPhase.RESERVED, next.phase());
+            assertEquals(old.epoch() + 2, next.epoch());
+            assertNotEquals(old.sessionId(), next.sessionId());
+            assertEquals(2L, next.baseVersion());
+            time.addAndGet(2_000_000_000L);
+            error("OWNER_MISMATCH", () -> store.reopen(world, wrongDevice, 2L));
+            error("WORLD_OWNED", () -> store.reserve(world, "访客", id(), id()));
+            error("ACQUISITION_CANCELLED", () -> store.reserve(world, "房主", device, request));
+            error("STALE_EPOCH", () -> store.ready(world, old, WorldStore.ReadyStage.START_CONFIRMED, 2L, null));
+            error("STALE_EPOCH", () -> store.heartbeat(world, old, null));
+            store.cancelCreation(world, old);
+            assertEquals(next, store.reopen(world, old, 2L));
+        }
+        try (var store = open()) {
+            assertEquals(next, store.reopen(world, old, 2L));
+            assertEquals(next, store.reserve(world, "房主", device, old.sessionId()).view());
+            var current = identity(next);
+            store.ready(world, current, SAVE_SYNCED, 2L, null);
+            error("STALE_EPOCH", () -> store.reopen(world, old, 2L));
+            var confirmed = store.ready(world, current, WorldStore.ReadyStage.START_CONFIRMED, 2L, null);
+            assertEquals(confirmed, store.reopen(world, current, 2L));
+            assertEquals(WorldPhase.STARTING, confirmed.phase());
+        }
+    }
+
+    @Test
+    void lostConfirmationResponseRemainsOwnedEvenAfterRestartAndTimeout() throws Exception {
+        String world;
+        WorldStore.Identity owner;
+        var confirm = WorldStore.ReadyStage.START_CONFIRMED;
+        try (var store = open()) {
+            world = store.create("首次启动").worldId();
+            owner = identity(store.reserve(world, "房主", device, request).view());
+            store.ready(world, owner, SAVE_SYNCED, null, null);
+            error("BASE_VERSION_MISMATCH", () -> store.ready(world, owner, confirm, 1L, null));
+            assertEquals(WorldPhase.STARTING, store.ready(world, owner, confirm, null, null).phase());
+            assertEquals(WorldPhase.STARTING, store.ready(world, owner, confirm, null, null).phase());
+            error("INVALID_PHASE", () -> store.cancelCreation(world, owner));
+            error("HOST_UNAVAILABLE", () -> store.joinTunnelOwner(world));
+        }
+        try (var store = open()) {
+            time.addAndGet(90_000_000_000L);
+            assertEquals("RECOVERY_REQUIRED", store.list().getFirst().status());
+            error("WORLD_OWNED", () -> store.reserve(world, "访客", id(), id()));
+            assertEquals(owner, identity(store.reopen(world, owner, null)));
+            store.ready(world, owner, WorldStore.ReadyStage.RESUME, null, null);
+            store.ready(world, owner, PORT_OPENED, null, endpoint);
+            assertEquals(owner, store.joinTunnelOwner(world));
+            assertEquals(WorldPhase.RUNNING, store.ready(world, owner, confirm, null, null).phase());
+        }
+    }
+
+    @Test
+    void restartKeepsOnlyUnconfirmedReservationsExpirable() throws Exception {
+        String world;
+        try (var store = open()) {
+            world = store.create("准备中").worldId();
+            store.reserve(world, "房主", device, request);
+            store.acquire(store.create("旧版").worldId(), "房主", device, id());
+        }
+        try (var store = open()) {
+            time.addAndGet(30_000_000_000L);
+            store.expireReservations();
+            assertTrue(store.reserve(world, "访客", id(), id()).acquired());
+            assertTrue(store.list().stream().anyMatch(view -> view.status().equals("RECOVERY_REQUIRED")));
+        }
+    }
+
     /**
      * 验证获取、两阶段 ready 和两阶段 stop 的完整状态流转，重复及迟到请求不能回退阶段。
      * 分别在停止中和报告上传完成后重启，确认会话、任期及退出进度保留，权威版本未发布且访客不能接管。

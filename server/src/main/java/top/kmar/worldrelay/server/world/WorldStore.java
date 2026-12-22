@@ -20,7 +20,7 @@ import java.util.*;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
-/** 唯一的元数据写入入口；退出、超时和上传完成声明均不会释放所有权。 */
+/** 唯一的元数据写入入口；仅未确认的临时任期可以超时，正式所有权始终持久保留。 */
 public final class WorldStore implements AutoCloseable {
 
     private java.util.function.Consumer<String> tunnelInvalidated = ignored -> {};
@@ -46,6 +46,12 @@ public final class WorldStore implements AutoCloseable {
         var phase = entry.metadata.state().phase();
         if (phase != WorldPhase.STARTING && phase != WorldPhase.RUNNING)
             throw conflict("INVALID_PHASE", "World is not ready for a host tunnel");
+    }
+
+    public synchronized void checkOperatorReader(String world, Identity identity) throws WorldAccessException {
+        var phase = owned(world, identity).metadata.state().phase();
+        if (phase != WorldPhase.TRIAL && phase != WorldPhase.STARTING && phase != WorldPhase.RUNNING)
+            throw conflict("INVALID_PHASE", "World is not ready for operator sync");
     }
 
     public synchronized Identity joinTunnelOwner(String world) throws WorldAccessException {
@@ -79,7 +85,7 @@ public final class WorldStore implements AutoCloseable {
     private final Set<String> names = new HashSet<>();
     private boolean closed;
 
-    public enum ReadyStage {SAVE_SYNCED, RESUME, PORT_OPENED}
+    public enum ReadyStage {SAVE_SYNCED, START_CONFIRMED, RESUME, PORT_OPENED}
 
     public enum StopStage {BEGIN, UPLOAD_COMPLETE}
 
@@ -195,7 +201,26 @@ public final class WorldStore implements AutoCloseable {
 
     public synchronized List<WorldSummary> list() {
         ensureOpen();
+        expireReservations();
         return worlds.values().stream().map(this::summary).toList();
+    }
+
+    public synchronized void expireReservations() {
+        if (!closed) worlds.values().forEach(this::expireReservation);
+    }
+
+    // 与确认、续约和下一次获取共用同一把锁；后台扫描间隙的迟到请求也不能复活过期任期。
+    private void expireReservation(Entry entry) {
+        var state = entry.metadata.state();
+        if (entry.unavailable || !state.phase().provisional()
+            || ticker.getAsLong() - entry.lastSeen < heartbeatTimeoutNanos) return;
+        try {
+            revokeReservation(entry);
+        } catch (IOException | RuntimeException failure) {
+            entry.unavailable = true;
+            System.getLogger(getClass().getName()).log(System.Logger.Level.ERROR,
+                "Could not persist expired reservation, blocking world " + entry.metadata.worldId(), failure);
+        }
     }
 
     record AdminState(WorldMetadata metadata, String status, boolean online, boolean unavailable,
@@ -217,6 +242,7 @@ public final class WorldStore implements AutoCloseable {
     }
 
     private AdminState adminState(Entry entry) {
+        expireReservation(entry);
         boolean online = entry.metadata.state().owner() != null && online(entry, ticker.getAsLong());
         return new AdminState(entry.metadata, status(entry), online, entry.unavailable, entry.lastContactAt,
             entry.restore != null, entry.players);
@@ -369,13 +395,25 @@ public final class WorldStore implements AutoCloseable {
             || state.epoch() != sourceEpoch + 1 || !Objects.equals(baseVersion, state.committedVersion())
             || entry.metadata.cancellations().isEmpty()) return false;
         var last = entry.metadata.cancellations().getLast();
-        return last.epoch() == sourceEpoch && last.owner().username().equals(username) && last.owner().deviceId().equals(deviceId);
+        return (last.phase() == null || !last.phase().provisional()) && last.epoch() == sourceEpoch && last.owner().username().equals(username)
+            && last.owner().deviceId().equals(deviceId);
     }
 
     public synchronized Acquisition acquire(
         String worldId, String username, String deviceId, String requestId,
         Long sourceEpoch, Long sourceBaseVersion
     )
+        throws IOException, WorldAccessException {
+        return acquire(worldId, username, deviceId, requestId, sourceEpoch, sourceBaseVersion, WorldPhase.PREPARING);
+    }
+
+    public synchronized Acquisition reserve(String worldId, String username, String deviceId, String requestId)
+        throws IOException, WorldAccessException {
+        return acquire(worldId, username, deviceId, requestId, null, null, WorldPhase.RESERVED);
+    }
+
+    private Acquisition acquire(String worldId, String username, String deviceId, String requestId,
+                                Long sourceEpoch, Long sourceBaseVersion, WorldPhase initial)
         throws IOException, WorldAccessException {
         UserStore.validateUsername(username);
         checkUserAccess(username);
@@ -406,12 +444,45 @@ public final class WorldStore implements AutoCloseable {
         }
         if (sourceEpoch != null && !canReuseLocal(entry, username, deviceId, sourceEpoch, sourceBaseVersion))
             throw conflict("LOCAL_REUSE_NOT_ALLOWED", "World has another hosting term or its committed version changed");
-        if (state.epoch() == Long.MAX_VALUE) throw conflict("EPOCH_EXHAUSTED", "World epoch is exhausted");
+        if (state.epoch() == Long.MAX_VALUE || initial.provisional() && state.epoch() == Long.MAX_VALUE - 1)
+            throw conflict("EPOCH_EXHAUSTED", "World epoch is exhausted");
         var owner = new WorldMetadata.Owner(username, deviceId, UUID.randomUUID().toString(), requestId);
-        persist(entry, new WorldMetadata.State(state.epoch() + 1, WorldPhase.PREPARING, owner,
+        persist(entry, new WorldMetadata.State(state.epoch() + 1, initial, owner,
             state.committedVersion(), state.committedVersion(), state.lastCommittedAt(), null));
         touch(entry);
         return new Acquisition(true, view(entry));
+    }
+
+    /** 恢复前只查任期，反复点击旧会话不能为未确认的启动续期。 */
+    public synchronized OwnershipView inspect(String worldId, Identity identity) throws WorldAccessException {
+        return view(owned(worldId, identity));
+    }
+
+    /** 与启动确认互斥。正式任期原样恢复，临时预约的撤销与重新获取只写一次元数据。 */
+    public synchronized OwnershipView reopen(String worldId, Identity identity, Long baseVersion)
+        throws IOException, WorldAccessException {
+        checkUserAccess(identity.username());
+        Entry entry = entry(worldId);
+        var state = entry.metadata.state();
+        var history = entry.metadata.cancellations();
+        // 旧会话号作为新预约的请求号。回包丢失时仅允许原客户端取回尚未启动的同一份预约。
+        if (state.phase() == WorldPhase.RESERVED && state.epoch() - 2 == identity.epoch()
+            && state.owner().requestId().equals(identity.sessionId())
+            && state.owner().username().equals(identity.username()) && state.owner().deviceId().equals(identity.deviceId())
+            && !history.isEmpty() && history.getLast().matches(identity) && history.getLast().abandonId() == null) {
+            checkBase(state, baseVersion);
+            return view(entry);
+        }
+        checkOwner(state, identity);
+        checkBase(state, baseVersion);
+        if (!state.phase().provisional()) return view(entry);
+        // 撤销、获取各占一个任期号，并为新预约到期保留一次撤销。
+        if (state.epoch() > Long.MAX_VALUE - 3) throw conflict("EPOCH_EXHAUSTED", "World epoch is exhausted");
+        var owner = new WorldMetadata.Owner(identity.username(), identity.deviceId(), UUID.randomUUID().toString(), identity.sessionId());
+        replaceReservation(entry, new WorldMetadata.State(state.epoch() + 2, WorldPhase.RESERVED, owner,
+            state.committedVersion(), state.committedVersion(), state.lastCommittedAt(), null));
+        touch(entry);
+        return view(entry);
     }
 
     public synchronized OwnershipView heartbeat(String worldId, Identity identity, Integer players) throws WorldAccessException {
@@ -422,7 +493,7 @@ public final class WorldStore implements AutoCloseable {
         return view(entry);
     }
 
-    /** 仅取消尚未开始生成的首次创建；与 ready 共用同步边界。 */
+    /** 仅取消未确认的预约或旧版尚未生成的首次创建；与 ready 共用同步边界。 */
     public synchronized void cancelCreation(String worldId, Identity identity) throws IOException, WorldAccessException {
         Entry entry = entry(worldId);
         for (var cancellation : entry.metadata.cancellations()) {
@@ -430,14 +501,26 @@ public final class WorldStore implements AutoCloseable {
         }
         entry = owned(worldId, identity);
         var state = entry.metadata.state();
-        if (state.phase() != WorldPhase.PREPARING || state.committedVersion() != null) {
-            throw conflict("INVALID_PHASE", "Only an unstarted new world can be cancelled");
+        if (!state.phase().provisional() && (state.phase() != WorldPhase.PREPARING || state.committedVersion() != null)) {
+            throw conflict("INVALID_PHASE", "Only a provisional session or an unstarted new world can be cancelled");
         }
         if (state.epoch() == Long.MAX_VALUE) throw conflict("EPOCH_EXHAUSTED", "World epoch is exhausted");
+        revokeReservation(entry);
+    }
+
+    private void revokeReservation(Entry entry) throws IOException {
+        var state = entry.metadata.state();
+        replaceReservation(entry, new WorldMetadata.State(Math.incrementExact(state.epoch()), WorldPhase.FREE, null, null,
+            state.committedVersion(), state.lastCommittedAt(), null));
+    }
+
+    private void replaceReservation(Entry entry, WorldMetadata.State next) throws IOException {
+        var state = entry.metadata.state();
         var history = new ArrayList<>(entry.metadata.cancellations());
-        history.add(new WorldMetadata.Cancellation(state.owner(), state.epoch(), Instant.now().toString()));
-        var free = new WorldMetadata.State(state.epoch() + 1, WorldPhase.FREE, null, null, null, null, null);
-        persist(entry, new WorldMetadata(entry.metadata.worldId(), entry.metadata.name(), entry.metadata.createdAt(), free, history, entry.metadata.commits(), entry.metadata.allowOfflinePlayers()));
+        history.add(new WorldMetadata.Cancellation(state.owner(), state.epoch(), clock.instant().toString(),
+            null, null, null, state.phase().provisional() ? state.phase() : null, null));
+        persist(entry, new WorldMetadata(entry.metadata.worldId(), entry.metadata.name(), entry.metadata.createdAt(),
+            next, history, entry.metadata.commits(), entry.metadata.allowOfflinePlayers()));
         entry.seen = false;
         entry.joinReady = false;
         entry.players = null;
@@ -500,7 +583,20 @@ public final class WorldStore implements AutoCloseable {
         Objects.requireNonNull(stage);
         Entry entry = owned(worldId, identity);
         var state = entry.metadata.state();
+        if (stage == ReadyStage.START_CONFIRMED) {
+            if (endpoint != null) throw new IllegalArgumentException("Unexpected endpoint");
+            checkBase(state, baseVersion);
+            if (state.phase() == WorldPhase.TRIAL) {
+                // 持久化确认后才应答。尚未登记实际端点，访客仍不能加入。
+                persist(entry, state.transition(WorldPhase.STARTING, null));
+            } else if (state.phase() != WorldPhase.STARTING && state.phase() != WorldPhase.RUNNING) {
+                throw conflict("INVALID_PHASE", "World is not awaiting start confirmation");
+            }
+            touch(entry);
+            return view(entry);
+        }
         if (stage == ReadyStage.RESUME) {
+            if (state.phase().provisional()) throw conflict("START_UNCONFIRMED", "Start has not been confirmed");
             if (endpoint != null) throw new IllegalArgumentException("Unexpected endpoint");
             checkBase(state, baseVersion);
             // 已进入上传阶段的世界只允许重试提交，不能重开可写副本。
@@ -518,6 +614,7 @@ public final class WorldStore implements AutoCloseable {
         if (stage == ReadyStage.SAVE_SYNCED) {
             if (endpoint != null) throw new IllegalArgumentException("Unexpected endpoint");
             checkBase(state, baseVersion);
+            if (state.phase() == WorldPhase.RESERVED) persist(entry, state.transition(WorldPhase.TRIAL, null));
             if (state.phase() == WorldPhase.PREPARING) persist(entry, state.transition(WorldPhase.STARTING, null));
             // STARTING/RUNNING 的迟到重试不改变阶段，也不恢复端点。
             touch(entry);
@@ -541,6 +638,7 @@ public final class WorldStore implements AutoCloseable {
         Objects.requireNonNull(stage);
         Entry entry = owned(worldId, identity);
         var state = entry.metadata.state();
+        if (state.phase().provisional()) throw conflict("START_UNCONFIRMED", "Start has not been confirmed");
         boolean stopping = state.phase() == WorldPhase.STOPPING || state.phase() == WorldPhase.COMMITTING;
         if (stage == StopStage.BEGIN) {
             if (!stopping) {
@@ -564,6 +662,7 @@ public final class WorldStore implements AutoCloseable {
         validateId(worldId);
         Entry entry = worlds.get(worldId);
         if (entry == null) throw new WorldAccessException(404, "WORLD_NOT_FOUND", "World not found");
+        expireReservation(entry);
         if (entry.unavailable) throw new WorldAccessException(503, "WORLD_STATE_UNAVAILABLE", "World state requires server recovery");
         return entry;
     }
@@ -590,7 +689,7 @@ public final class WorldStore implements AutoCloseable {
                 throw conflict("INVALID_PHASE", "World must be stopped before upload");
             }
             if (state.phase() == WorldPhase.STOPPING) persist(entry, state.transition(WorldPhase.COMMITTING, null));
-        } else if (state.phase() != WorldPhase.PREPARING && state.phase() != WorldPhase.STARTING) {
+        } else if (!state.phase().provisional() && state.phase() != WorldPhase.PREPARING && state.phase() != WorldPhase.STARTING) {
             throw conflict("INVALID_PHASE", "World cannot be downloaded in this phase");
         }
         touch(entry);
@@ -898,9 +997,12 @@ public final class WorldStore implements AutoCloseable {
 
     private Entry owned(String worldId, Identity identity) throws WorldAccessException {
         checkUserAccess(identity.username());
-        Objects.requireNonNull(identity);
         Entry entry = entry(worldId);
-        var state = entry.metadata.state();
+        checkOwner(entry.metadata.state(), identity);
+        return entry;
+    }
+
+    private static void checkOwner(WorldMetadata.State state, Identity identity) throws WorldAccessException {
         var owner = state.owner();
         if (owner == null) {
             if (identity.epoch() < state.epoch()) throw conflict("STALE_EPOCH", "Ownership epoch was revoked");
@@ -911,7 +1013,6 @@ public final class WorldStore implements AutoCloseable {
         }
         if (state.epoch() != identity.epoch()) throw conflict("STALE_EPOCH", "Ownership epoch does not match");
         if (!owner.sessionId().equals(identity.sessionId())) throw conflict("SESSION_MISMATCH", "Ownership session does not match");
-        return entry;
     }
 
     private static void checkBase(WorldMetadata.State state, Long version) throws WorldAccessException {
@@ -943,6 +1044,8 @@ public final class WorldStore implements AutoCloseable {
         var state = entry.metadata.state();
         if (entry.unavailable) return "RECOVERY_REQUIRED";
         if (entry.restore != null) return "COMMITTING";
+        if (state.phase() == WorldPhase.RESERVED) return "PREPARING";
+        if (state.phase() == WorldPhase.TRIAL) return "STARTING";
         if (state.owner() != null && (!online(entry, ticker.getAsLong())
             || (state.phase() == WorldPhase.RUNNING && (!entry.joinReady || !tunnelAvailable.test(entry.metadata.worldId())))))
             return "RECOVERY_REQUIRED";
@@ -1109,7 +1212,10 @@ public final class WorldStore implements AutoCloseable {
                     WorldMetadata metadata = WorldMetadata.parse(json);
                     if (!id.equals(metadata.worldId())) throw new IllegalArgumentException("World ID mismatch");
                     if (!names.add(metadata.name())) throw new IOException("Duplicate world name in metadata: " + id);
-                    worlds.put(id, new Entry(metadata)); // 从不恢复在线状态或可加入标记。
+                    Entry entry = new Entry(metadata);
+                    // 重启时临时预约获得一个续约窗口，不恢复在线状态或可加入标记。
+                    if (metadata.state().phase().provisional()) entry.lastSeen = ticker.getAsLong();
+                    worlds.put(id, entry);
                 } catch (IllegalArgumentException | DateTimeException | NullPointerException failure) {
                     throw new IOException("Invalid world metadata: " + id);
                 }

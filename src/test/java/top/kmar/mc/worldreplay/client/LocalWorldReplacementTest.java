@@ -60,7 +60,8 @@ class LocalWorldReplacementTest {
             Files.writeString(Files.createDirectory(oldWorld.resolve("mod-data")).resolve("train.dat"), "unuploaded-train");
             api.createContext("/api/v1/worlds/", exchange -> {
                 try (exchange) {
-                    boolean acquire = exchange.getRequestURI().getPath().endsWith("/acquire");
+                    boolean acquire = exchange.getRequestURI().getPath().endsWith("/acquire")
+                        || exchange.getRequestURI().getPath().endsWith("/reserve");
                     boolean check = exchange.getRequestURI().getPath().endsWith("/check-local-reuse");
                     var request = JsonParser.parseString(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
                     if (check) {

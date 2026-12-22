@@ -143,9 +143,15 @@ public final class SharedWorldCreation {
                     });
                     return;
                 }
+                WorldOwnershipClient.View reopened = null;
                 if (ownedSession && session.stage() != LocalWorldSession.Stage.UPLOADING && session.stage() != LocalWorldSession.Stage.CANCELLING) {
                     // 旧获取请求的去重记录可能已淘汰；先检查持有关系，不能用旧请求重新获得所有权。
-                    WorldOwnershipClient.command(settings, user, session, "heartbeat", null);
+                    if (session.canResume()) {
+                        reopened = WorldOwnershipClient.reopen(settings, user, session);
+                        session = reopened.reopenedSession(session);
+                    } else {
+                        WorldOwnershipClient.command(settings, user, session, "heartbeat", null);
+                    }
                 }
                 if (current.status().equals("RUNNING") && !ownedSession) {
                     joinGuest(parent, settings, user, worldId, worldName);
@@ -228,8 +234,15 @@ public final class SharedWorldCreation {
                 }
                 WorldOwnershipClient.View view;
                 try {
-                    view = WorldOwnershipClient.acquire(settings, user, session);
+                    view = reopened != null ? reopened : WorldOwnershipClient.acquire(settings, user, session);
                 } catch (WorldOwnershipClient.RequestException failure) {
+                    if (failure.status() == 404 && session.localSource() == null) {
+                        client.execute(() -> {
+                            joining = false;
+                            show(parent, "reserve_unavailable", false, () -> join(parent, worldId, worldName));
+                        });
+                        return;
+                    }
                     if (failure.status() == 409 && session.stage() == LocalWorldSession.Stage.ACQUIRING) {
                         var changed = SharedWorldListClient.fetch(settings, user).stream().filter(world -> world.worldId().equals(worldId)).findFirst();
                         if (changed.isPresent() && changed.get().status().equals("RUNNING")) {
@@ -239,8 +252,9 @@ public final class SharedWorldCreation {
                     }
                     throw failure;
                 }
-                if (!view.phase().equals("PREPARING") && !((session.stage() == LocalWorldSession.Stage.DOWNLOADING || session.localSource() != null)
-                    && view.phase().equals("STARTING"))) {
+                if (!view.phase().equals("RESERVED") && !view.phase().equals("PREPARING")
+                    && !((session.stage() == LocalWorldSession.Stage.DOWNLOADING || session.localSource() != null)
+                    && (view.phase().equals("TRIAL") || view.phase().equals("STARTING")))) {
                     client.execute(() -> {
                         joining = false;
                         show(parent, "unfinished", false, null);
@@ -251,6 +265,7 @@ public final class SharedWorldCreation {
                 else view.checkSession(session);
                 store.write(session);
                 var creation = new Creation(parent, user, settings, store, session, view.allowOfflinePlayers());
+                creation.start = new HostingStart(view.provisional());
                 Creation previous = active;
                 if (previous != null) previous.stopHeartbeat();
                 active = creation;
@@ -266,7 +281,12 @@ public final class SharedWorldCreation {
                         creation.downloadAndOpen();
                     });
                 } else {
-                    creation.storage = LevelStorageSource.createDefault(store.saves(session.epoch()));
+                    try {
+                        creation.storage = LevelStorageSource.createDefault(store.saves(session.epoch()));
+                    } catch (IOException | RuntimeException failure) {
+                        creation.abandonPreparation();
+                        throw failure;
+                    }
                     client.execute(() -> {
                         joining = false;
                         try {
@@ -274,6 +294,7 @@ public final class SharedWorldCreation {
                             CreateWorldScreen.openFresh(client, new ReturnScreen(creation));
                             if (client.screen instanceof CreateWorldScreen screen) screen.getUiState().setName(worldName);
                         } catch (RuntimeException failure) {
+                            creation.abandonPreparation();
                             show(parent, "failed", false, () -> join(parent, worldId, worldName));
                         } finally {
                             opening = null;
@@ -387,6 +408,8 @@ public final class SharedWorldCreation {
         private final LocalWorldSessionStore store;
         // 仅由单线程 IO 队列更新，volatile 将最新状态发布给客户端主线程。
         private volatile LocalWorldSession session;
+        // 既有正式会话及恢复本地未提交进度不经过临时启动期。
+        private HostingStart start = new HostingStart(false);
         private LevelStorageSource storage;
         private ScheduledFuture<?> heartbeat;
         private volatile boolean busy;
@@ -395,6 +418,7 @@ public final class SharedWorldCreation {
         private volatile boolean normalStop;
         private volatile boolean saveReturned;
         private volatile boolean finishing;
+        private volatile boolean localExitSaved;
         private volatile SharedWorldHost tunnelHost;
         private volatile boolean fenced;
         private volatile OperatorPolicy operatorPolicy;
@@ -453,7 +477,7 @@ public final class SharedWorldCreation {
                     if (result.republish() && host != null) host.republish();
                 } catch (IOException failure) {
                     autoCheckpointIntervalMinutes = 0;
-                    WorldRelay.LOGGER.warn("Shared world heartbeat failed; ownership is retained");
+                    WorldRelay.LOGGER.warn("Shared world heartbeat failed ({})", failure.getClass().getSimpleName());
                     return;
                 }
                 try {
@@ -466,6 +490,32 @@ public final class SharedWorldCreation {
 
         private void stopHeartbeat() {
             if (heartbeat != null) heartbeat.cancel(false);
+        }
+
+        /** 仅用于还未进入世界的失败路径。确认请求的结果不明时绝不调用取消。 */
+        private void abandonPreparation() {
+            if (start.confirmed()) return;
+            stopHeartbeat();
+            if (active == this) active = null;
+            IO.execute(() -> {
+                try {
+                    WorldOwnershipClient.cancelCreation(settings, user, session);
+                    if (session.equals(store.read())) save(session.with(LocalWorldSession.Stage.CANCELLED, null));
+                } catch (IOException failure) {
+                    WorldRelay.LOGGER.warn("Could not confirm reservation cancellation, renewal stopped");
+                }
+            });
+        }
+
+        private void confirmStart() {
+            if (active != this || finishing || start.isNotAwaiting(net.minecraft.Util.getMillis())) return;
+            try {
+                var view = WorldOwnershipClient.command(settings, user, session, "ready", "START_CONFIRMED");
+                start.reply(net.minecraft.Util.getMillis(), view.phase().equals("STARTING"), false);
+            } catch (IOException failure) {
+                boolean retry = !(failure instanceof WorldOwnershipClient.RequestException rejected) || rejected.status() >= 500;
+                start.reply(net.minecraft.Util.getMillis(), false, retry);
+            }
         }
 
         private void loadOperators() throws IOException {
@@ -529,7 +579,7 @@ public final class SharedWorldCreation {
                     Path game = Minecraft.getInstance().gameDirectory.toPath();
                     worldDirectory = SharedWorldSync.download(game, settings, user, session, store, progress);
                     var view = WorldOwnershipClient.command(settings, user, session, "ready", "SAVE_SYNCED");
-                    if (!view.phase().equals("STARTING") || !java.util.Objects.equals(view.baseVersion(), session.baseVersion())) {
+                    if (!view.phase().equals(start.confirmed() ? "STARTING" : "TRIAL") || !Objects.equals(view.baseVersion(), session.baseVersion())) {
                         throw new IOException("Unexpected start state");
                     }
                     storage = LevelStorageSource.createDefault(store.saves(session.epoch()));
@@ -544,11 +594,13 @@ public final class SharedWorldCreation {
                         offerReplacement(parent, settings, user, store, session);
                         return;
                     }
-                    WorldRelay.LOGGER.warn("Shared world download or start failed; ownership and local files are retained");
+                    WorldRelay.LOGGER.warn("Shared world download or start failed ({}), local files are retained", failure.getClass().getSimpleName());
+                    abandonPreparation();
                     Minecraft.getInstance().execute(() -> {
                         busy = false;
-                        show(parent, failure instanceof SshUnavailableException ? "ssh_unavailable" : "download_failed", false,
-                            session.stage() == LocalWorldSession.Stage.DOWNLOADING ? this::downloadAndOpen : null);
+                        String message = failure instanceof SshUnavailableException ? "ssh_unavailable"
+                            : start.confirmed() ? "download_failed" : "preparation_failed";
+                        show(parent, message, false, () -> join(parent, session.worldId(), ""));
                     });
                 }
             });
@@ -556,7 +608,10 @@ public final class SharedWorldCreation {
 
         private void openExisting() {
             new WorldOpenFlows(Minecraft.getInstance(), storage).openWorld(session.folder(),
-                () -> show(parent, "recovery_failed", false, null));
+                () -> {
+                    abandonPreparation();
+                    show(parent, start.confirmed() ? "recovery_failed" : "preparation_failed", false, null);
+                });
         }
 
         private boolean checkpointAvailable() {
@@ -814,7 +869,8 @@ public final class SharedWorldCreation {
                 try {
                     save(session.with(LocalWorldSession.Stage.START_REQUESTED, folder));
                     var view = WorldOwnershipClient.command(settings, user, session, "ready", "SAVE_SYNCED");
-                    if (view.hasSave() || !view.phase().equals("STARTING")) throw new IOException("Unexpected start state");
+                    if (view.hasSave() || !view.phase().equals(start.confirmed() ? "STARTING" : "TRIAL"))
+                        throw new IOException("Unexpected start state");
                     loadOperators();
                     Path target = storage.getBaseDir().resolve(folder).normalize();
                     if (!target.getParent().equals(storage.getBaseDir())) throw new IOException("Invalid world path");
@@ -828,7 +884,8 @@ public final class SharedWorldCreation {
                         try {
                             vanillaCreate.run();
                         } catch (RuntimeException failure) {
-                            show(parent, "unfinished", false, null);
+                            abandonPreparation();
+                            show(parent, start.confirmed() ? "unfinished" : "preparation_failed", false, null);
                         } finally {
                             resuming = false;
                             busy = false;
@@ -839,10 +896,12 @@ public final class SharedWorldCreation {
                         offerReplacement(parent, settings, user, store, session);
                         return;
                     }
-                    WorldRelay.LOGGER.warn("Shared world start did not complete; local data and ownership are retained");
+                    WorldRelay.LOGGER.warn("Shared world start did not complete, local data is retained");
+                    abandonPreparation();
                     Minecraft.getInstance().execute(() -> {
                         busy = false;
-                        show(parent, "start_failed", false, worldDirectory == null ? () -> begin(folder, vanillaCreate) : null);
+                        show(parent, start.confirmed() ? "start_failed" : "preparation_failed", false,
+                            start.confirmed() && worldDirectory == null ? () -> begin(folder, vanillaCreate) : null);
                     });
                 }
             });
@@ -872,6 +931,7 @@ public final class SharedWorldCreation {
                         offerReplacement(parent, settings, user, store, session);
                         return;
                     }
+                    if (!start.confirmed()) stopHeartbeat();
                     // 所有 session 写操作都在同一个 IO 线程上，不存在并发的读改写。
                     //noinspection NonAtomicOperationOnVolatileField
                     session = session.with(LocalWorldSession.Stage.CANCELLING, null);
@@ -940,6 +1000,10 @@ public final class SharedWorldCreation {
         creation.finishing = true;
         creation.cancelCheckpointCapture();
         if (creation.tunnelHost != null) creation.tunnelHost.close();
+        if (!creation.start.stopAndShouldUpload()) {
+            creation.stopHeartbeat();
+            return;
+        }
         IO.execute(() -> {
             try {
                 creation.save(creation.session.with(LocalWorldSession.Stage.STOPPING, creation.session.folder()));
@@ -969,6 +1033,11 @@ public final class SharedWorldCreation {
 
     public static boolean managed(MinecraftServer server) {
         return matching(server) != null;
+    }
+
+    public static boolean awaitingStart(MinecraftServer server) {
+        Creation creation = matching(server);
+        return creation != null && !creation.start.confirmed();
     }
 
     /** initServer 和运行时刷新均在服务器线程调用，登录前必须已取得中心名单。 */
@@ -1010,6 +1079,11 @@ public final class SharedWorldCreation {
 
     @SubscribeEvent
     public static void onLeft(ClientPlayerNetworkEvent.LoggingOut event) {
+        Creation creation = active;
+        // doWorldLoad 在创建内置服务器之前也会发出一次没有玩家的 LoggingOut。
+        if (event.getPlayer() != null && creation != null && creation.session.stage() == LocalWorldSession.Stage.STARTED
+            && !creation.start.stopAndShouldUpload())
+            creation.stopHeartbeat();
         SharedWorldConnection.left(event.getConnection());
     }
 
@@ -1018,12 +1092,19 @@ public final class SharedWorldCreation {
         Creation creation = matching(event.getServer());
         if (creation == null) return;
         creation.finishing = true;
+        boolean upload = creation.start.stopAndShouldUpload();
+        if (!upload) creation.stopHeartbeat();
         IO.execute(() -> {
             try {
                 // 事件仍在服务器线程中触发；IO 线程等待 onServerExit 与所有 finally 完成。
                 event.getServer().getRunningThread().join();
                 if (!creation.normalStop || !creation.saveReturned) {
                     throw new IOException("World did not stop cleanly");
+                }
+                if (!upload) {
+                    // 保持 STARTED 供再次选择时向服务端核实，不写入会触发自动补传的 STOPPED。
+                    creation.localExitSaved = true;
+                    return;
                 }
                 creation.save(creation.session.with(LocalWorldSession.Stage.STOPPED, creation.session.folder()));
                 if (creation.fenced) {
@@ -1051,8 +1132,26 @@ public final class SharedWorldCreation {
         SharedWorldConnection.tick();
         Creation creation = active;
         var server = client.getSingleplayerServer();
-        if (creation != null && !creation.finishing && !creation.fenced && client.player != null && server != null && matching(server) == creation) {
+        if (creation != null && !creation.finishing && !creation.fenced && client.player != null && client.level != null
+            && server != null && matching(server) == creation) {
             long now = net.minecraft.Util.getMillis();
+            // 本地玩家对象早于地形加载界面关闭，不把加载时间算入两秒保护期。
+            switch (creation.start.tick(now, client.screen == null && client.getOverlay() == null)) {
+                case WAIT -> { return; }
+                case CONFIRM -> {
+                    IO.execute(creation::confirmStart);
+                    return;
+                }
+                case DISCONNECT -> {
+                    WorldRelay.LOGGER.warn("Start confirmation unavailable, stopping locally without upload");
+                    creation.finishing = true;
+                    creation.stopHeartbeat();
+                    client.level.disconnect();
+                    client.disconnect(new SharedWorldOperationScreen(creation.parent, "saving_local", true, null));
+                    return;
+                }
+                case PUBLISH -> { }
+            }
             creation.displayCheckpoint(client, now);
             if (creation.tunnelHost == null && now >= creation.nextHostAttempt) {
                 creation.nextHostAttempt = now + 5_000;
@@ -1070,13 +1169,20 @@ public final class SharedWorldCreation {
                 server.execute(() -> host.players(server.getPlayerCount()));
             }
         }
-        if (creation == null || !creation.finishing || client.level != null || creation.finishScreenShown) return;
+        if (creation == null || !creation.finishing || client.level != null) return;
+        if (creation.localExitSaved) {
+            active = null;
+            client.setScreen(creation.parent);
+            return;
+        }
+        if (creation.finishScreenShown) return;
         creation.finishScreenShown = true;
         if (creation.finishMessage.equals("ownership_lost")) {
             creation.chooseReplacement();
             return;
         }
-        client.setScreen(new SharedWorldOperationScreen(creation.parent, creation.finishMessage, creation.finishPending,
+        String message = creation.finishPending && !creation.start.confirmed() ? "saving_local" : creation.finishMessage;
+        client.setScreen(new SharedWorldOperationScreen(creation.parent, message, creation.finishPending,
             creation.finishMessage.equals("upload_failed") || creation.finishMessage.equals("ssh_unavailable")
                 ? creation::uploadStopped : null,
             creation.finishPending ? creation.uploadProgress : null));

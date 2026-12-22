@@ -21,7 +21,7 @@ import java.util.Set;
 /** 固定协调路由共享有界 JSON 解析；只从鉴权上下文读取用户，不接受客户端指定持有者。 */
 public final class WorldOwnershipHandler implements HttpHandler {
 
-    public enum Action {ACQUIRE, HEARTBEAT, READY, STOP, CANCEL_CREATION, CHECK_LOCAL_REUSE}
+    public enum Action {ACQUIRE, RESERVE, INSPECT, REOPEN, HEARTBEAT, READY, STOP, CANCEL_CREATION, CHECK_LOCAL_REUSE}
 
     private static final int MAX_BODY_BYTES = 4096;
     private static final Set<String> IDENTITY_FIELDS = Set.of("worldId", "deviceId", "sessionId", "epoch");
@@ -65,8 +65,10 @@ public final class WorldOwnershipHandler implements HttpHandler {
             }
             OwnershipView view;
             int status = 200;
-            if (action == Action.ACQUIRE) {
-                var result = worlds.acquire(command.worldId, username, command.deviceId, command.requestId, command.sourceEpoch, command.baseVersion);
+            if (action == Action.ACQUIRE || action == Action.RESERVE) {
+                var result = action == Action.RESERVE
+                    ? worlds.reserve(command.worldId, username, command.deviceId, command.requestId)
+                    : worlds.acquire(command.worldId, username, command.deviceId, command.requestId, command.sourceEpoch, command.baseVersion);
                 view = result.view();
                 status = result.acquired() ? 201 : 200;
             } else {
@@ -77,12 +79,14 @@ public final class WorldOwnershipHandler implements HttpHandler {
                     return;
                 }
                 view = switch (action) {
+                    case INSPECT -> worlds.inspect(command.worldId, identity);
+                    case REOPEN -> worlds.reopen(command.worldId, identity, command.baseVersion);
                     case HEARTBEAT -> worlds.heartbeat(command.worldId, identity, command.playerCount);
                     case READY -> "PORT_OPENED".equals(command.stage)
                         ? tunnels.ready(command.worldId, identity, command.tunnelId)
                         : worlds.ready(command.worldId, identity, WorldStore.ReadyStage.valueOf(command.stage), command.baseVersion, null);
                     case STOP -> worlds.stop(command.worldId, identity, WorldStore.StopStage.valueOf(command.stage), command.baseVersion);
-                    case ACQUIRE, CANCEL_CREATION, CHECK_LOCAL_REUSE -> throw new IllegalStateException("Already handled action");
+                    case ACQUIRE, RESERVE, CANCEL_CREATION, CHECK_LOCAL_REUSE -> throw new IllegalStateException("Already handled action");
                 };
             }
             JsonWriter writer = new JsonWriter();
@@ -129,16 +133,17 @@ public final class WorldOwnershipHandler implements HttpHandler {
         reader.endObject();
         reader.finish();
         Set<String> required = new HashSet<>();
-        if (action == Action.ACQUIRE) {
+        if (action == Action.ACQUIRE || action == Action.RESERVE) {
             required.addAll(Set.of("worldId", "deviceId", "requestId"));
-            if (sourceEpoch != null) required.addAll(Set.of("sourceEpoch", "baseVersion"));
+            if (action == Action.ACQUIRE && sourceEpoch != null) required.addAll(Set.of("sourceEpoch", "baseVersion"));
         } else if (action == Action.CHECK_LOCAL_REUSE) required.addAll(Set.of("worldId", "deviceId", "sourceEpoch", "baseVersion"));
         else {
             required.addAll(IDENTITY_FIELDS);
             if (epoch < 1) throw new IllegalArgumentException("Invalid epoch");
             WorldStore.validateId(session);
         }
-        if (action == Action.READY) {
+        if (action == Action.REOPEN) required.add("baseVersion");
+        else if (action == Action.READY) {
             required.add("stage");
             WorldStore.ReadyStage ready = WorldStore.ReadyStage.valueOf(Objects.requireNonNullElse(stage, ""));
             if (ready != WorldStore.ReadyStage.PORT_OPENED) required.add("baseVersion");
@@ -157,7 +162,7 @@ public final class WorldOwnershipHandler implements HttpHandler {
         if (!fields.containsAll(required) || !allowed.containsAll(fields)) throw new IllegalArgumentException("Invalid fields");
         WorldStore.validateId(world);
         WorldStore.validateId(device);
-        if (action == Action.ACQUIRE) WorldStore.validateId(request);
+        if (action == Action.ACQUIRE || action == Action.RESERVE) WorldStore.validateId(request);
         if (base != null && base < 1) throw new IllegalArgumentException("Invalid base version");
         if (sourceEpoch != null && (sourceEpoch < 1 || sourceEpoch > Long.MAX_VALUE - 2))
             throw new IllegalArgumentException("Invalid local source epoch");

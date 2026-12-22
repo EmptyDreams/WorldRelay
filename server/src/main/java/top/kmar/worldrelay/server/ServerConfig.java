@@ -38,7 +38,7 @@ public record ServerConfig(String bindAddress, int port, int maxConcurrentReques
         new Option("http.shutdown-grace-seconds", "停止服务时等待正在处理的 HTTP 请求结束的秒数。", ServerConfig::shutdownGraceSeconds),
         new Option("registration.port", "本机管理端口，固定监听 127.0.0.1；同目录的管理终端自动读取此项，请勿开放到公网。", ServerConfig::registrationPort),
         new Option("ownership.heartbeat-interval-seconds", "房主发送心跳的建议间隔，单位秒，至少为 1。", ServerConfig::heartbeatIntervalSeconds),
-        new Option("ownership.heartbeat-timeout-seconds", "判定房主离线的秒数，须大于心跳间隔；离线不会自动允许他人接管。", ServerConfig::heartbeatTimeoutSeconds),
+        new Option("ownership.heartbeat-timeout-seconds", "须大于心跳间隔。超时只撤销未确认的启动预约，正式房主离线仍保留所有权。", ServerConfig::heartbeatTimeoutSeconds),
         new Option("checkpoint.auto-interval-minutes", "房主自动创建并上传检查点的间隔，单位分钟；0 表示关闭。", ServerConfig::autoCheckpointIntervalMinutes),
         new Option("ssh.rrsync-command", "rrsync 程序的完整路径，按服务器实际安装位置填写。", config -> config.ssh().rrsyncCommand()),
         new Option("ssh.transfer-user", "SSH 存档传输使用的 Linux 账户，默认使用生成配置时的服务账户。", config -> config.ssh().transferUser()),

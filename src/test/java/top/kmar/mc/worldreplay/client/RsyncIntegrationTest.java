@@ -53,6 +53,7 @@ class RsyncIntegrationTest {
         Files.createDirectories(original.resolve("模组数据/空目录"));
         Files.writeString(original.resolve("模组数据/列车.dat"), "train-one");
         Files.writeString(original.resolve("delete-on-next-handover.dat"), "obsolete");
+        confirm(settingsA, alice, a);
         var uploadA = SharedWorldSync.prepareUpload(a.with(LocalWorldSession.Stage.STOPPED, "world"), storeA);
         storeA.write(uploadA);
         SharedWorldSync.upload(game, settingsA, alice, uploadA, storeA);
@@ -73,6 +74,7 @@ class RsyncIntegrationTest {
         Files.write(bWorld.resolve("region/r.0.0.mca"), chunks);
         Files.writeString(bWorld.resolve("模组数据/列车.dat"), "train-two");
         Files.delete(bWorld.resolve("delete-on-next-handover.dat"));
+        confirm(settingsB, bob, b);
         var uploadB = SharedWorldSync.prepareUpload(b.with(LocalWorldSession.Stage.STOPPED, "world"), storeB);
         storeB.write(uploadB);
         SharedWorldSync.upload(game, settingsB, bob, uploadB, storeB);
@@ -88,9 +90,15 @@ class RsyncIntegrationTest {
         assertEquals("train-one", Files.readString(original.resolve("模组数据/列车.dat")));
         assertNotEquals(SnapshotFiles.hashFile(original.resolve("region/r.0.0.mca")), SnapshotFiles.hashFile(latest.resolve("region/r.0.0.mca")));
         // 最后从未启动游戏，仅在这个隔离服务中提交已下载的完整快照以完成清理。
+        confirm(settingsA, alice, nextA);
         var finalUpload = SharedWorldSync.prepareUpload(nextA.with(LocalWorldSession.Stage.STOPPED, "world"), storeA);
         storeA.write(finalUpload);
         SharedWorldSync.upload(game, settingsA, alice, finalUpload, storeA);
+    }
+
+    private void confirm(ClientConnectionSettings settings, String user, LocalWorldSession session) throws Exception {
+        assertEquals("TRIAL", WorldOwnershipClient.command(settings, user, session, "ready", "SAVE_SYNCED").phase());
+        assertEquals("STARTING", WorldOwnershipClient.command(settings, user, session, "ready", "START_CONFIRMED").phase());
     }
 
     private ClientConnectionSettings settings(String token) {
