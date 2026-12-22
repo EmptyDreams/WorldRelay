@@ -13,7 +13,7 @@ class RsyncFixtureTest(unittest.TestCase):
         return {"hostPublicKey": "ssh-ed25519 test-key", "privateKey": "test private key",
                 "rsyncCommand": {"host": "127.0.0.1", "port": 2222, "user": "runner",
                                  "arguments": ["-rt", "--checksum", "--no-whole-file", "--delete-delay", "--partial",
-                                               "--timeout=60", "--stats", "--exclude=/world/session.lock", "-e", "{ssh}",
+                                               "--timeout=60", "--stats", "-e", "{ssh}",
                                                "--", "./", "runner@127.0.0.1:./"]}}
 
     def fixture(self, root):

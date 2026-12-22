@@ -39,7 +39,7 @@ class RsyncFixture:
             raise RuntimeError("Transfer ticket did not contain the fixture's host key")
         remote = f"{self.user}@127.0.0.1:./"
         template = ["-rt", "--checksum", "--no-whole-file", "--delete-delay", "--partial", "--timeout=60",
-                    "--stats", "--exclude=/world/session.lock", "-e", "{ssh}", "--"]
+                    "--stats", "-e", "{ssh}", "--"]
         template += ["./", remote] if upload else [remote, "./"]
         if command["arguments"] != template:
             raise RuntimeError("Unexpected rsync arguments or transfer direction")

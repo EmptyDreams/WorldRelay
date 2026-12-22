@@ -4,6 +4,7 @@ import argparse
 import base64
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -30,14 +31,30 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def manifest_bytes(world):
+def payload_file(payload, name):
+    # 与 SnapshotPayload.file 一致，按逻辑路径而非内容分桶。
+    key = hashlib.sha256(name.encode("utf-8")).hexdigest()
+    return payload / "files" / key[:2] / key[2:]
+
+
+def remove_payload_file(path):
+    # flat-v1 校验也会拒绝清单之外的空桶。
+    path.unlink()
+    if not any(path.parent.iterdir()):
+        path.parent.rmdir()
+
+
+def manifest_bytes(files):
     # 测试数据的路径只用 BMP 字符，其 UTF-8 与 Java writeUTF 的编码一致。
-    entries = sorted(world.rglob("*"), key=lambda path: path.relative_to(world).as_posix())
+    directories = {"empty-directory"}
+    for name in files:
+        directories.update(parent.as_posix() for parent in Path(name).parents if parent != Path("."))
+    entries = sorted(directories | files.keys())
     result = bytearray(struct.pack(">II", 0x57525332, len(entries)))
     for path in entries:
-        name = path.relative_to(world).as_posix().encode()
-        directory = path.is_dir()
-        data = b"" if directory else path.read_bytes()
+        name = path.encode()
+        directory = path in directories
+        data = b"" if directory else files[path]
         digest = b"" if directory else hashlib.sha256(data).hexdigest().encode()
         result += struct.pack(">H", len(name)) + name
         result += struct.pack(">?QH", directory, len(data), len(digest)) + digest
@@ -45,7 +62,6 @@ def manifest_bytes(world):
 
 
 def write_snapshot(payload, world_id, revision):
-    world = payload / "world"
     files = {
         "level.dat": f"synthetic-training-level-{revision}".encode(),
         "data/地图.dat": bytes(range(256)) * (1024 + revision),
@@ -64,13 +80,40 @@ def write_snapshot(payload, world_id, revision):
     if revision == 1:
         files["deleted-next-version.txt"] = b"delete this in the next snapshot"
     for name, data in files.items():
-        target = world / name
+        target = payload_file(payload, name)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
-    (world / "empty-directory").mkdir()
-    manifest = manifest_bytes(world)
+    manifest = manifest_bytes(files)
     (payload / "manifest.bin").write_bytes(manifest)
     return hashlib.sha256(manifest).hexdigest()
+
+
+def verify_snapshot(payload, expected_hash):
+    manifest = (payload / "manifest.bin").read_bytes()
+    require(hashlib.sha256(manifest).hexdigest() == expected_hash, "Download manifest hash differs")
+    stream = io.BytesIO(manifest)
+    magic, count = struct.unpack(">II", stream.read(8))
+    require(magic == 0x57525332, "Unexpected manifest format")
+    expected = {payload / "manifest.bin", payload / "files"}
+    for _ in range(count):
+        length, = struct.unpack(">H", stream.read(2))
+        name = stream.read(length).decode()
+        directory, size, digest_length = struct.unpack(">?QH", stream.read(11))
+        digest = stream.read(digest_length).decode("ascii")
+        if directory:
+            continue
+        path = payload_file(payload, name)
+        expected.update((path.parent, path))
+        data = path.read_bytes()
+        require(len(data) == size and hashlib.sha256(data).hexdigest() == digest, f"Download content differs for {name}")
+    require(set(payload.rglob("*")) == expected, "Unexpected download entries")
+
+
+def transfer_request(command):
+    # 申请或关闭传输时发送布局，提交和回执查询仍使用原始 manifestHash。
+    request = dict(command, layout="flat-v1")
+    request.pop("manifestHash", None)
+    return request
 
 
 class Workload:
@@ -148,7 +191,7 @@ class Workload:
         return {world["worldId"]: world for world in self.call("worlds")["worlds"]}
 
     def transfer_ticket(self, action, command, user):
-        ticket = self.action(action, command, user=user, poll=True)
+        ticket = self.action(action, transfer_request(command), user=user, poll=True)
         require(ticket["privateKey"].startswith("-----BEGIN OPENSSH PRIVATE KEY-----"), "Missing temporary SSH key")
         return ticket
 
@@ -162,20 +205,18 @@ class Workload:
         require(path.is_dir(), "Transfer preparation did not create payload")
         return path
 
-    def download(self, owner, user, base, *, ssh=None, destination=None):
+    def download(self, owner, user, base, expected_hash, *, ssh=None, destination=None):
         command = dict(owner, baseVersion=base, uploadId=self.uid())
         ticket = self.transfer_ticket("download", command, user)
+        require(ticket["manifestHash"] == expected_hash, "Download ticket references a different snapshot")
         if ssh is None:
             payload = self.staged_payload(command, user, "download")
         else:
             payload = destination
             ssh.transfer(ticket, payload, upload=False)
-        manifest = (payload / "manifest.bin").read_bytes()
-        require(hashlib.sha256(manifest).hexdigest() == ticket["manifestHash"], "Download manifest hash differs")
-        require(manifest_bytes(payload / "world") == manifest, "Download files differ from authoritative manifest")
-        self.action("close-download", command, user=user)
-        self.action("close-download", command, user=user)
-        return ticket["manifestHash"]
+        verify_snapshot(payload, expected_hash)
+        self.action("close-download", transfer_request(command), user=user)
+        self.action("close-download", transfer_request(command), user=user)
 
     def prepare_commit(self, owner, user, base, revision, *, checkpoint=False, corrupt=False, ssh=None, incomplete=False):
         command = dict(owner, baseVersion=base, uploadId=self.uid())
@@ -187,23 +228,22 @@ class Workload:
             if not checkpoint:
                 self.action("stop", dict(owner, stage="BEGIN"), user=user)
             if incomplete:
-                (client_payload / "world/level.dat").write_bytes(b"interrupted-upload")
+                payload_file(client_payload, "level.dat").write_bytes(b"interrupted-upload")
             ticket = self.stage_upload(command, user, client_payload, checkpoint=checkpoint, ssh=ssh)
             if corrupt:
                 self.reject_bad_uploads(owner, user, command, ticket)
         return command
 
     def stage_upload(self, command, user, client_payload, *, checkpoint=False, ssh=None):
-        request = {key: value for key, value in command.items() if key != "manifestHash"}
-        ticket = self.transfer_ticket("checkpoint-upload" if checkpoint else "upload", request, user)
+        ticket = self.transfer_ticket("checkpoint-upload" if checkpoint else "upload", command, user)
         if ssh is not None:
             ssh.transfer(ticket, client_payload, upload=True)
         else:
             payload = self.staged_payload(command, user, "upload-checkpoint" if checkpoint else "upload")
             # 在服务端铺底的快照上覆盖更新，并同步本版本删除的夹具。
-            obsolete = "world/deleted-next-version.txt"
-            if not (client_payload / obsolete).exists():
-                (payload / obsolete).unlink(missing_ok=True)
+            obsolete = payload_file(payload, "deleted-next-version.txt")
+            if obsolete.exists() and not payload_file(client_payload, "deleted-next-version.txt").exists():
+                remove_payload_file(obsolete)
             shutil.copytree(client_payload, payload, dirs_exist_ok=True)
         return ticket
 
@@ -211,15 +251,14 @@ class Workload:
         payload = self.staged_payload(command, user, "upload")
         manifest_file = payload / "manifest.bin"
         manifest = manifest_file.read_bytes()
-        world = payload / "world"
-        level = world / "level.dat"
+        level = payload_file(payload, "level.dat")
         contents = level.read_bytes()
         self.call("users/disable", {"username": user}, admin=True)
         self.action("heartbeat", owner, user=user, expected=401)
         detail = self.action("detail", {"worldId": owner["worldId"]}, admin=True)
         require(detail["world"]["epoch"] == owner["epoch"], "Disabling user changed ownership")
         self.call("users/enable", {"username": user}, admin=True)
-        renewed = self.transfer_ticket("upload", {key: value for key, value in command.items() if key != "manifestHash"}, user)
+        renewed = self.transfer_ticket("upload", command, user)
         require(renewed["privateKey"] != original_ticket["privateKey"], "Disabled transfer authorization was reused")
         self.action("commit", dict(command, manifestHash="0" * 64), user=user, expected=503, poll=True)
         malformed = b"invalid-manifest-format"
@@ -233,10 +272,11 @@ class Workload:
         self.action("acquire", {"worldId": owner["worldId"], "deviceId": self.uid(), "requestId": self.uid()},
                     user="Guest", expected=409)
         level.write_bytes(contents)
-        extra = world / "unlisted.bin"
+        extra = payload_file(payload, "unlisted.bin")
+        extra.parent.mkdir(exist_ok=True)
         extra.write_bytes(b"not-in-the-manifest")
         self.action("commit", command, user=user, expected=503, poll=True)
-        extra.unlink()
+        remove_payload_file(extra)
 
     def publish(self, command, user, *, checkpoint=False):
         action = "checkpoint-commit" if checkpoint else "commit"
@@ -433,7 +473,8 @@ class Workload:
         require(self.action("acquire", acquisition)["sessionId"] == owner["sessionId"], "Acquire retry changed ownership")
         self.action("heartbeat", owner, user="Guest", expected=403)
         self.action("ready", dict(owner, stage="SAVE_SYNCED", baseVersion=123), expected=409)
-        self.action("download", dict(owner, baseVersion=None, uploadId=self.uid()), expected=409, poll=True, code="NO_SNAPSHOT")
+        download = transfer_request(dict(owner, baseVersion=None, uploadId=self.uid()))
+        self.action("download", download, expected=409, poll=True, code="NO_SNAPSHOT")
         self.action("tunnel-ticket", {"worldId": world, "role": "join", "allowNewPlayer": False}, user="Guest", expected=409)
         with self.tunnel_flow(owner, "Host", None, steady=True, verify=verify):
             endpoint = self.worlds()[world]["endpoint"]
@@ -443,14 +484,15 @@ class Workload:
                     "Checkpoint did not advance the base under the same running ownership")
             require(self.worlds()[world]["endpoint"] == endpoint, "Checkpoint changed the published endpoint")
         self.mark(self.mode + ": live checkpoint under the active hosting term")
-        self.commit(owner, "Host", 1, 2, corrupt=verify)
+        backup_hash = self.commit(owner, "Host", 1, 2, corrupt=verify)["manifestHash"]
         self.action("acquire", acquisition, expected=409)
         self.mark(self.mode + ": empty world, idempotent acquire and stopped upload")
 
         owner2, view, _ = self.acquire(world, "Guest")
         require(view["hasSave"] and view["baseVersion"] == 2, "Next owner did not receive authoritative version")
-        self.download(owner2, "Guest", 2)
-        self.action("upload", dict(owner2, baseVersion=2, uploadId=self.uid()), user="Guest", expected=409)
+        self.download(owner2, "Guest", 2, backup_hash)
+        upload = transfer_request(dict(owner2, baseVersion=2, uploadId=self.uid()))
+        self.action("upload", upload, user="Guest", expected=409)
         with self.tunnel_flow(owner2, "Guest", 2, steady=True):
             pass
         self.commit(owner2, "Guest", 2, 3)
@@ -478,7 +520,7 @@ class Workload:
         require(not self.action("check-local-reuse", reuse)["allowed"], "Intervening host allowed stale local reuse")
         self.action("acquire", dict(reuse, requestId=self.uid()), expected=409, code="LOCAL_REUSE_NOT_ALLOWED")
         final_owner, _, _ = self.acquire(world)
-        self.download(final_owner, "Host", 4)
+        self.download(final_owner, "Host", 4, backup_hash)
         receipt = self.commit(final_owner, "Host", 4, 5)
         backups = self.action("backups", {"worldId": world}, admin=True)
         require(backups["currentVersion"] == 5, "Backup list lost current authority")
@@ -552,8 +594,7 @@ class Workload:
         next_owner, view, _ = self.acquire(world, "Guest")
         require(view["baseVersion"] == 1, "Handover did not load the first owner's save")
         with tempfile.TemporaryDirectory(dir=self.root, prefix="client-") as temporary:
-            downloaded = self.download(next_owner, "Guest", 1, ssh=ssh, destination=Path(temporary))
-            require(downloaded == first["manifestHash"], "Downloaded a different authoritative snapshot")
+            self.download(next_owner, "Guest", 1, first["manifestHash"], ssh=ssh, destination=Path(temporary))
         with self.host_tunnel(next_owner, "Guest", 1):
             pass
         partial = self.prepare_commit(next_owner, "Guest", 1, 2, ssh=ssh, incomplete=True)
@@ -583,8 +624,7 @@ class Workload:
             if ssh is not None:
                 # 用旧客户端副本铺底，经 rsync 验证增量覆盖和删除均生效。
                 write_snapshot(destination, world, 1)
-            downloaded = self.download(returned, "Host", 2, ssh=ssh, destination=destination)
-            require(downloaded == command["manifestHash"], "Recovered upload did not reach the next owner")
+            self.download(returned, "Host", 2, command["manifestHash"], ssh=ssh, destination=destination)
         self.abandon(world)
         transport = " via SSH/rsync" if ssh is not None else ""
         self.mark(self.mode + ": staged upload recovered after process kill; A-B-A handover" + transport)
