@@ -130,7 +130,7 @@ public final class BundledRsync {
         }
     }
 
-    /** 两个绝对路径始终处于同一目录，供后续 ProcessBuilder 调用。 */
+    /** 供 ProcessBuilder 调用的绝对路径，系统 SSH 可与 rsync 位于不同目录。 */
     public record Executables(Path rsync, Path ssh) {
 
     }

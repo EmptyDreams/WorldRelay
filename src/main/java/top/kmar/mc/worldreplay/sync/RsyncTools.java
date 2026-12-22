@@ -1,14 +1,17 @@
 package top.kmar.mc.worldreplay.sync;
 
+import top.kmar.mc.worldreplay.WorldRelay;
+
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
-/** 按明确的来源选择同步程序；文件检查须在 IO 线程执行，不启动程序或解释命令行。 */
+/** 仅在后台准备同步工具。内置模式在传输前检查 SSH 能否启动，不连接服务器。 */
 public final class RsyncTools {
 
     private RsyncTools() {
@@ -17,10 +20,76 @@ public final class RsyncTools {
     public static BundledRsync.Executables prepare(Path gameDirectory, RsyncMode mode, String rsyncPath, String sshPath)
         throws IOException {
         return switch (mode) {
-            case BUNDLED -> BundledRsync.extract(gameDirectory);
+            case BUNDLED -> selectSsh(BundledRsync.extract(gameDirectory), System.getenv("SystemRoot"),
+                ssh -> new ProcessBuilder(ssh.toString(), "-V")
+                    .directory(ssh.getParent().toFile())
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start());
             case AUTO -> findInstalled(isWindows(), System.getenv("PATH"));
             case CUSTOM -> customExecutables(rsyncPath, sshPath);
         };
+    }
+
+    @FunctionalInterface
+    interface SshStarter {
+        Process start(Path ssh) throws IOException;
+    }
+
+    /** 内置 SSH 依赖 Windows 的 libcrypto.dll，文件校验通过也可能因缺少入口点而无法启动。 */
+    static BundledRsync.Executables selectSsh(BundledRsync.Executables bundled, String systemRoot, SshStarter starter)
+        throws IOException {
+        try {
+            String failure = probeFailure(bundled.ssh(), starter);
+            if (failure == null) return bundled;
+
+            Path system = systemSsh(systemRoot);
+            String fallback = system == null ? "not installed" : probeFailure(system, starter);
+            if (fallback != null) {
+                WorldRelay.LOGGER.warn("SSH startup checks failed: bundled={}, Windows OpenSSH={}", failure, fallback);
+                throw new SshUnavailableException();
+            }
+            WorldRelay.LOGGER.warn("Bundled SSH startup check failed ({}), using Windows OpenSSH with bundled rsync", failure);
+            return new BundledRsync.Executables(bundled.rsync(), system);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("SSH startup check interrupted", interrupted);
+        }
+    }
+
+    private static Path systemSsh(String systemRoot) {
+        // 仅允许系统 OpenSSH 目录，不从 PATH 或游戏目录挑选替代程序。
+        if (systemRoot == null) return null;
+        try {
+            Path root = Path.of(systemRoot);
+            if (!root.isAbsolute()) return null;
+            Path ssh = root.resolve("System32/OpenSSH/ssh.exe");
+            return isExecutable(ssh) ? ssh : null;
+        } catch (InvalidPathException | SecurityException ignored) {
+            return null;
+        }
+    }
+
+    private static String probeFailure(Path ssh, SshStarter starter) throws InterruptedException {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        try {
+            Process process = starter.start(ssh);
+            try {
+                if (!process.waitFor(5, TimeUnit.SECONDS)) return "timeout";
+                int exit = process.exitValue();
+                return exit == 0 ? null : "exit 0x%08X".formatted(exit);
+            } finally {
+                if (process.isAlive()) process.destroyForcibly();
+            }
+        } catch (IOException | SecurityException failure) {
+            return failure.getClass().getSimpleName();
+        }
+    }
+
+    public static final class SshUnavailableException extends IOException {
+        private SshUnavailableException() {
+            super("Neither bundled SSH nor Windows OpenSSH could start");
+        }
     }
 
     /** 保存前校验所选来源；内置模式仅检查平台，不为保存配置而重新提取文件。 */

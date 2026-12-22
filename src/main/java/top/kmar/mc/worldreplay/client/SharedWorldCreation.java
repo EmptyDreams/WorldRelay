@@ -28,6 +28,7 @@ import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import top.kmar.mc.worldreplay.WorldRelay;
 import top.kmar.mc.worldreplay.playerdata.SharedPlayerData;
 import top.kmar.mc.worldreplay.permissions.MemoryOpList;
+import top.kmar.mc.worldreplay.sync.RsyncTools.SshUnavailableException;
 import top.kmar.worldrelay.permissions.OperatorPolicy;
 
 import java.io.IOException;
@@ -546,7 +547,7 @@ public final class SharedWorldCreation {
                     WorldRelay.LOGGER.warn("Shared world download or start failed; ownership and local files are retained");
                     Minecraft.getInstance().execute(() -> {
                         busy = false;
-                        show(parent, "download_failed", false,
+                        show(parent, failure instanceof SshUnavailableException ? "ssh_unavailable" : "download_failed", false,
                             session.stage() == LocalWorldSession.Stage.DOWNLOADING ? this::downloadAndOpen : null);
                     });
                 }
@@ -684,7 +685,7 @@ public final class SharedWorldCreation {
                     fenced = true;
                     if (tunnelHost != null) tunnelHost.close();
                     checkpointMessage("ownership_lost");
-                } else checkpointError("upload_failed", failure);
+                } else checkpointError(failure instanceof SshUnavailableException ? "ssh_unavailable" : "upload_failed", failure);
             } finally {
                 checkpointProgress = null;
                 checkpointBusy = false;
@@ -781,7 +782,7 @@ public final class SharedWorldCreation {
                     WorldRelay.LOGGER.warn("Shared world upload did not complete; snapshot, ownership and retry identity are retained", failure);
                     Minecraft.getInstance().execute(() -> {
                         busy = false;
-                        finishMessage = "upload_failed";
+                        finishMessage = failure instanceof SshUnavailableException ? "ssh_unavailable" : "upload_failed";
                         finishPending = false;
                         finishScreenShown = false;
                     });
@@ -1076,7 +1077,8 @@ public final class SharedWorldCreation {
             return;
         }
         client.setScreen(new SharedWorldOperationScreen(creation.parent, creation.finishMessage, creation.finishPending,
-            creation.finishMessage.equals("upload_failed") ? creation::uploadStopped : null,
+            creation.finishMessage.equals("upload_failed") || creation.finishMessage.equals("ssh_unavailable")
+                ? creation::uploadStopped : null,
             creation.finishPending ? creation.uploadProgress : null));
     }
 

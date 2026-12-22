@@ -7,13 +7,117 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 class RsyncToolsTest {
 
     @TempDir
     Path temporary;
+
+    private final BundledRsync.Executables bundled = new BundledRsync.Executables(
+        Path.of("worldrelay-tools/rsync.exe"), Path.of("worldrelay-tools/ssh.exe"));
+
+    private static Process exited(int code) throws InterruptedException {
+        Process process = mock(Process.class);
+        when(process.waitFor(5, TimeUnit.SECONDS)).thenReturn(true);
+        when(process.exitValue()).thenReturn(code);
+        return process;
+    }
+
+    @Test
+    void workingBundleDoesNotLaunchSystemSsh() throws Exception {
+        executable(temporary.resolve("System32/OpenSSH"), "ssh.exe");
+        var calls = new ArrayList<Path>();
+        var success = exited(0);
+        assertSame(bundled, RsyncTools.selectSsh(bundled, temporary.toString(), ssh -> {
+            calls.add(ssh);
+            return success;
+        }));
+        assertEquals(List.of(bundled.ssh()), calls);
+    }
+
+    /** Windows 缺失 DLL 入口点时，必须实际探测系统 SSH，保留原 rsync。 */
+    @Test
+    void missingEntryPointFallsBackOnlyToWorkingSystemSsh() throws Exception {
+        Path system = executable(temporary.resolve("System32/OpenSSH"), "ssh.exe");
+        var calls = new ArrayList<Path>();
+        var broken = exited(0xC0000139);
+        var success = exited(0);
+        var tools = RsyncTools.selectSsh(bundled, temporary.toString(), ssh -> {
+            calls.add(ssh);
+            return ssh.equals(system) ? success : broken;
+        });
+        assertEquals(List.of(bundled.ssh(), system), calls);
+        assertEquals(new BundledRsync.Executables(bundled.rsync(), system), tools);
+    }
+
+    @Test
+    void failedLaunchAndBrokenSystemSshReportUnavailability() throws Exception {
+        Path system = executable(temporary.resolve("System32/OpenSSH"), "ssh.exe");
+        var broken = exited(1);
+        assertThrows(RsyncTools.SshUnavailableException.class, () ->
+            RsyncTools.selectSsh(bundled, temporary.toString(), ssh -> {
+                if (ssh.equals(system)) return broken;
+                throw new IOException("could not launch");
+            }));
+        verify(broken).exitValue();
+    }
+
+    @Test
+    void missingOrInvalidWindowsRootNeverSearchesPath() throws Exception {
+        var broken = exited(0xC0000135);
+        for (String root : new String[]{null, "", "relative", "bad\0path", temporary.toString()}) {
+            var calls = new ArrayList<Path>();
+            assertThrows(RsyncTools.SshUnavailableException.class, () ->
+                RsyncTools.selectSsh(bundled, root, ssh -> {
+                    calls.add(ssh);
+                    return broken;
+                }));
+            assertEquals(List.of(bundled.ssh()), calls);
+        }
+    }
+
+    @Test
+    void timedOutProbeIsTerminatedBeforeFallback() throws Exception {
+        Path system = executable(temporary.resolve("System32/OpenSSH"), "ssh.exe");
+        Process hung = mock(Process.class);
+        when(hung.isAlive()).thenReturn(true);
+        var success = exited(0);
+        var tools = RsyncTools.selectSsh(bundled, temporary.toString(), ssh -> {
+            if (ssh.equals(bundled.ssh())) return hung;
+            verify(hung).destroyForcibly();
+            return success;
+        });
+        assertEquals(system, tools.ssh());
+    }
+
+    @Test
+    void interruptionStopsProbeWithoutFallbackAndRestoresInterrupt() throws Exception {
+        executable(temporary.resolve("System32/OpenSSH"), "ssh.exe");
+        Process process = mock(Process.class);
+        when(process.waitFor(5, TimeUnit.SECONDS)).thenThrow(new InterruptedException());
+        when(process.isAlive()).thenReturn(true);
+        var calls = new ArrayList<Path>();
+        try {
+            var failure = assertThrows(IOException.class, () ->
+                RsyncTools.selectSsh(bundled, temporary.toString(), ssh -> {
+                    calls.add(ssh);
+                    return process;
+                }));
+            assertInstanceOf(InterruptedException.class, failure.getCause());
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            Thread.interrupted();
+        }
+        assertEquals(List.of(bundled.ssh()), calls);
+        verify(process).destroyForcibly();
+    }
 
     /** 验证自定义模式使用用户明确指定的 SSH，即使 rsync 同目录另有 SSH，也不能替换用户选择。 */
     @Test
