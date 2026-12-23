@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import top.kmar.mc.worldreplay.sync.RsyncMode;
 import top.kmar.worldrelay.snapshot.SnapshotPayload;
+import top.kmar.worldrelay.snapshot.SnapshotFiles;
 import top.kmar.worldrelay.snapshot.SnapshotManifest;
 
 import java.io.IOException;
@@ -46,9 +47,9 @@ class SharedWorldSyncTest {
             UUID.randomUUID().toString(), 2, LocalWorldSession.Stage.STOPPED, "world", 7L, null, null);
     }
 
-    /** 验证已停服世界在持有目录保护锁时能生成固定上传快照，重试复用原快照和上传标识。 */
+    /** 停服只写清单，后续重试必须拒绝与原清单不同的内容。 */
     @Test
-    void onlyStoppedWorldsCanProduceFixedRetryableUploadSnapshots() throws Exception {
+    void onlyStoppedWorldsCanPrepareAnUploadAndChangesInvalidateItsManifest() throws Exception {
         var session = stopped();
         assertFalse(session.with(LocalWorldSession.Stage.PREPARING, null).canOpenCreation());
         assertFalse(session.with(LocalWorldSession.Stage.PREPARING, null).canCancel());
@@ -66,20 +67,35 @@ class SharedWorldSyncTest {
         store.write(uploading);
         assertEquals(uploading, store.read());
         assertEquals(7L, uploading.baseVersion());
-        assertFalse(Files.exists(SnapshotPayload.file(store.transfer(2, "upload"), "session.lock")));
+        Path payload = store.transfer(2, "upload");
+        assertFalse(SnapshotPayload.hasFiles(payload));
+        var manifest = SnapshotManifest.read(payload.resolve("manifest.bin"), uploading.manifestHash());
+        SnapshotFiles.verify(world, manifest);
+        assertFalse(manifest.entries().stream().anyMatch(entry -> entry.path().equals("session.lock")));
+        assertTrue(manifest.entries().stream().anyMatch(entry -> entry.path().equals("mod-data/session.lock")));
         Files.writeString(world.resolve("level.dat"), "later-work-copy");
         assertEquals(uploading, SharedWorldSync.prepareUpload(uploading, store));
-        var manifest = SnapshotManifest.read(store.transfer(2, "upload").resolve("manifest.bin"), uploading.manifestHash());
-        assertEquals(manifest, SnapshotPayload.verifyLocal(store.transfer(2, "upload"), uploading.manifestHash()));
-        assertEquals("first-save", Files.readString(SnapshotPayload.file(store.transfer(2, "upload"), "level.dat")));
-        assertEquals("mod-owned-data", Files.readString(SnapshotPayload.file(store.transfer(2, "upload"), "mod-data/session.lock")));
-        assertEquals("later-work-copy", Files.readString(world.resolve("level.dat")));
+        assertThrows(IOException.class, () -> SnapshotFiles.verify(world, manifest));
+        Files.delete(world.resolve("session.lock"));
+        Files.move(world, payload.resolve("world"));
+        assertThrows(IOException.class, () -> SnapshotPayload.mapUpload(payload, uploading.manifestHash()));
+        assertFalse(Files.exists(payload.resolve("mapped")));
+        assertEquals("later-work-copy", Files.readString(payload.resolve("world/level.dat")));
     }
 
     /** 验证提交成功响应丢失后可查询确认，无需重新抢锁或启动 rsync。 */
     @Test
     void lostSuccessfulCommitResponseIsConfirmedWithoutStartingRsyncOrReacquiring() throws Exception {
-        var session = stopped().uploading(UUID.randomUUID().toString(), "b".repeat(64));
+        var stopped = stopped();
+        var store = new LocalWorldSessionStore(game, "https://relay:443", "Alice", UUID.randomUUID(), stopped.worldId());
+        Path world = Files.createDirectory(store.saves(2).resolve("world"));
+        Path level = Files.writeString(world.resolve("level.dat"), "saved");
+        Path original = Files.createLink(game.resolve("same-file"), level);
+        var session = SharedWorldSync.prepareUpload(stopped, store);
+        store.write(session);
+        Path payload = store.transfer(2, "upload");
+        Files.move(world, payload.resolve("world"));
+        SnapshotPayload.mapUpload(payload, session.manifestHash());
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         AtomicInteger queries = new AtomicInteger();
         server.createContext("/api/v1/worlds/commit-status", exchange -> {
@@ -96,11 +112,12 @@ class SharedWorldSyncTest {
         try {
             var settings = new ClientConnectionSettings("http://127.0.0.1", server.getAddress().getPort(), "token",
                 RsyncMode.CUSTOM, game.resolve("nonexistent-rsync").toString(), game.resolve("nonexistent-ssh").toString());
-            var store = new LocalWorldSessionStore(game, settings.serverUri().toString(), "Alice", UUID.randomUUID(), session.worldId());
             SharedWorldSync.upload(game, settings, "Alice", session, store);
             assertEquals(2, queries.get());
             assertFalse(Files.exists(store.root().resolve("tmp")));
             assertNotNull(store.cache());
+            assertTrue(Files.isSameFile(original, payload.resolve("world/level.dat")));
+            SnapshotPayload.verifyLocal(payload, session.manifestHash());
         } finally {
             server.stop(0);
         }
@@ -122,7 +139,7 @@ class SharedWorldSyncTest {
         Files.setLastModifiedTime(level, FileTime.from(Instant.EPOCH.plusSeconds(60)));
         assertNotEquals(initial, SharedWorldCheckpoint.fileState(world));
         assertFalse(Files.exists(SnapshotPayload.file(payload, "session.lock")));
-        SnapshotPayload.verifyLocal(payload, hash);
+        SnapshotPayload.verify(payload, hash);
         assertEquals("a", Files.readString(SnapshotPayload.file(payload, "level.dat")));
     }
 

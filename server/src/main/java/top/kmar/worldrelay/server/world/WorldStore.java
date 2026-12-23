@@ -586,13 +586,14 @@ public final class WorldStore implements AutoCloseable {
         Objects.requireNonNull(stage);
         Entry entry = owned(worldId, identity);
         var state = entry.metadata.state();
+        boolean startingOrRunning = state.phase() == WorldPhase.STARTING || state.phase() == WorldPhase.RUNNING;
         if (stage == ReadyStage.START_CONFIRMED) {
             if (endpoint != null) throw new IllegalArgumentException("Unexpected endpoint");
             checkBase(state, baseVersion);
             if (state.phase() == WorldPhase.TRIAL) {
                 // 持久化确认后才应答。尚未登记实际端点，访客仍不能加入。
                 persist(entry, state.transition(WorldPhase.STARTING, null));
-            } else if (state.phase() != WorldPhase.STARTING && state.phase() != WorldPhase.RUNNING) {
+            } else if (!startingOrRunning) {
                 throw conflict("INVALID_PHASE", "World is not awaiting start confirmation");
             }
             touch(entry);
@@ -623,7 +624,7 @@ public final class WorldStore implements AutoCloseable {
             touch(entry);
         } else {
             Objects.requireNonNull(endpoint);
-            if (state.phase() != WorldPhase.STARTING && state.phase() != WorldPhase.RUNNING) {
+            if (!startingOrRunning) {
                 throw conflict("INVALID_PHASE", "Save must be ready before opening the port");
             }
             if (state.phase() == WorldPhase.RUNNING && !endpoint.equals(state.endpoint())) {

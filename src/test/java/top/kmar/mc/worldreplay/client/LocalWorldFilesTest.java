@@ -207,7 +207,7 @@ class LocalWorldFilesTest {
         var committed = session(LocalWorldSession.Stage.COMMITTED).uploading(id(), hash)
             .with(LocalWorldSession.Stage.COMMITTED, "world");
         store.write(committed);
-        store.cache(committed, "upload", committed.manifestHash());
+        store.cacheUpload(committed);
         LocalWorldFiles.importSnapshot(store, source("imported"));
         store.cleanupAfterCheckpoint();
         assertTrue(requireCache(store).imported());
@@ -364,6 +364,7 @@ class LocalWorldFilesTest {
         Files.writeString(unfinished, "previous-partial-download");
         LocalWorldFiles.importSnapshot(store, source("server-version"));
         var imported = requireCache(store);
+        Path sameFile = Files.createLink(game.resolve("imported-level"), imported.payload().resolve("world/level.dat"));
         var requests = new AtomicInteger();
         server.createContext("/api/v1/worlds/download", exchange -> {
             byte[] body = ("{\"worldId\":\"" + world + "\",\"epoch\":7,\"uploadId\":\"" + session.sessionId()
@@ -383,7 +384,10 @@ class LocalWorldFilesTest {
             Path downloaded = SharedWorldSync.download(game, settings, "Dev", session, store);
             assertEquals(1, requests.get());
             assertEquals("server-version", Files.readString(downloaded.resolve("level.dat")));
-            assertFalse(requireCache(store).imported());
+            assertNull(store.cache());
+            assertTrue(Files.isSameFile(sameFile, downloaded.resolve("level.dat")));
+            assertFalse(SnapshotPayload.hasFiles(store.transfer(7, "download")));
+            assertEquals(downloaded, SharedWorldSync.download(game, settings, "Dev", session, store));
             assertFalse(Files.exists(imported.payload()));
         } finally {
             server.stop(0);
@@ -404,8 +408,9 @@ class LocalWorldFilesTest {
         server.createContext("/api/v1/worlds/download", exchange -> {
             var response = new com.google.gson.JsonObject();
             response.addProperty("worldId", world);
-            response.addProperty("epoch", 7);
-            response.addProperty("uploadId", session.sessionId());
+            var current = store.read();
+            response.addProperty("epoch", current.epoch());
+            response.addProperty("uploadId", current.sessionId());
             response.addProperty("manifestHash", "f".repeat(64));
             response.add("rsyncCommand", new com.google.gson.Gson().toJsonTree(
                 top.kmar.worldrelay.sync.RsyncCommand.create("127.0.0.1", 22, "relay", false)));
@@ -425,7 +430,15 @@ class LocalWorldFilesTest {
             Files.writeString(partial, "new-partial-download");
             assertThrows(IOException.class, () -> SharedWorldSync.download(game, settings, "Dev", session, store));
             assertEquals("new-partial-download", Files.readString(partial));
-            assertEquals(imported, requireCache(store));
+            Path same = Files.createLink(game.resolve("partial"), partial);
+            var retry = new LocalWorldSession(world, session.deviceId(), id(), id(), 9,
+                LocalWorldSession.Stage.DOWNLOADING, "world", 1L, null, null);
+            store.write(retry);
+            assertThrows(IOException.class, () -> SharedWorldSync.download(game, settings, "Dev", retry, store));
+            assertTrue(Files.isSameFile(same, store.transfer(9, "download").resolve("world/level.dat")));
+            assertFalse(Files.exists(partial));
+            assertNull(store.cache());
+            assertFalse(Files.exists(imported.payload()));
         } finally {
             server.stop(0);
         }

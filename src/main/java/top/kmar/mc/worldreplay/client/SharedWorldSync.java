@@ -2,8 +2,10 @@ package top.kmar.mc.worldreplay.client;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import net.minecraft.util.DirectoryLock;
 import org.jetbrains.annotations.Nullable;
 import top.kmar.mc.worldreplay.WorldRelay;
+import top.kmar.mc.worldreplay.sync.BundledRsync;
 import top.kmar.mc.worldreplay.sync.RsyncTools;
 import top.kmar.mc.worldreplay.sync.RsyncTransfer;
 import top.kmar.worldrelay.snapshot.SnapshotFiles;
@@ -19,7 +21,7 @@ import java.util.concurrent.TimeUnit;
 
 import static top.kmar.mc.worldreplay.client.WorldTransferProgress.Phase.*;
 
-/** 下载只能覆盖隔离的下载缓存；上传和在线检查点均使用固定副本与上传 ID。 */
+/** rsync 只访问当前任期的受管目录。下载、游戏和停服上传依次接管同一个世界目录。 */
 final class SharedWorldSync {
 
     private SharedWorldSync() {
@@ -36,58 +38,48 @@ final class SharedWorldSync {
         Path game, ClientConnectionSettings settings, String user, LocalWorldSession session,
         LocalWorldSessionStore store, WorldTransferProgress progress
     ) throws IOException {
-        if (session.baseVersion() == null) throw new IOException("No authoritative version");
-        Path payload = store.transfer(session.epoch(), "download");
-        seedCache(store, payload);
+        if (session.baseVersion() == null || session.stage() != LocalWorldSession.Stage.DOWNLOADING
+            || !session.equals(store.read())) throw new IOException("Download intent was not persisted");
         String id = session.sessionId();
         JsonObject ticket = request(settings, user, session, "download", id, null);
         String expected = ClientJson.requiredString(ticket, "manifestHash");
-        SnapshotManifest manifest;
-        progress.phase(VERIFYING);
         try {
-            manifest = SnapshotPayload.verifyLocal(payload, expected);
-        } catch (IOException incomplete) {
-            run(game, settings, payload, ticket, false, expected, progress);
-            manifest = SnapshotPayload.verifyLocal(payload, expected);
+            Path payload = store.transfer(session.epoch(), "download");
+            Path target = store.saves(session.epoch()).resolve(session.folder());
+            progress.phase(VERIFYING);
+            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                // 上次可能已完成原子移动。已有工作存档只允许校验，绝不让 --delete 触及它。
+                SnapshotFiles.verify(target, SnapshotManifest.read(payload.resolve(SnapshotManifest.FILE_NAME), expected));
+            } else {
+                seedCache(store, session.epoch(), payload);
+                try {
+                    SnapshotPayload.verifyLocal(payload, expected);
+                } catch (IOException incomplete) {
+                    run(game, settings, payload, ticket, Transfer.DOWNLOAD, expected, progress);
+                    SnapshotPayload.verifyLocal(payload, expected);
+                }
+                moveDirectory(payload.resolve("world"), target);
+            }
+            store.clearCacheIndex();
+            store.cleanupAfterCheckpoint();
+            return target;
+        } finally {
+            try {
+                request(settings, user, session, "close-download", id, null);
+            } catch (IOException ignored) { /* 只读密钥会过期，不改变下载结果。 */ }
         }
-        Path target = store.saves(session.epoch()).resolve(session.folder());
-        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-            // 只有从未允许 Minecraft 打开的 DOWNLOADING 阶段才允许复用这个已校验的目标。
-            SnapshotFiles.verify(target, manifest);
-        } else {
-            Path temporary = Files.createTempDirectory(store.saves(session.epoch()), ".download-");
-            Path copy = temporary.resolve("world");
-            SnapshotFiles.copyIsolated(payload.resolve("world"), copy, false);
-            SnapshotFiles.verify(copy, manifest);
-            Files.move(copy, target, StandardCopyOption.ATOMIC_MOVE);
-            Files.delete(temporary);
-        }
-        // 工作副本也完整生成后，才能替代失败会话和旧缓存；复制中断不淘汰旧数据。
-        store.cache(session, "download", expected);
-        store.cleanupAfterCheckpoint();
-        try {
-            request(settings, user, session, "close-download", id, null);
-        } catch (IOException ignored) { /* 只读密钥会过期，不影响已完成的完整性验证。 */ }
-        return target;
     }
 
     static LocalWorldSession prepareUpload(LocalWorldSession session, LocalWorldSessionStore store) throws IOException {
         if (session.stage() == LocalWorldSession.Stage.UPLOADING) return session;
         if (session.stage() != LocalWorldSession.Stage.STOPPED) throw new IOException("World has not stopped safely");
         Path payload = store.transfer(session.epoch(), "upload");
-        // 先在同一卷封存整个目录，再发布到固定位置。重试始终复用已记录摘要的原副本。
-        Path manifestFile = payload.resolve(SnapshotManifest.FILE_NAME);
-        String hash;
-        if (Files.exists(manifestFile, LinkOption.NOFOLLOW_LINKS)) {
-            hash = SnapshotFiles.hashFile(manifestFile);
-            SnapshotPayload.verifyLocal(payload, hash);
-        } else {
-            Path temporary = Files.createTempDirectory(payload.getParent(), ".upload-");
-            hash = SnapshotPayload.packLocal(store.saves(session.epoch()).resolve(session.folder()), temporary);
-            Files.delete(payload); // 仅移除 transfer() 刚创建的空目录。
-            Files.move(temporary, payload, StandardCopyOption.ATOMIC_MOVE);
-            SnapshotFiles.forceDirectory(payload.getParent());
-        }
+        if (SnapshotPayload.hasFiles(payload)) throw new IOException("Unexpected pending upload");
+        // 此时仍持有 Minecraft 目录锁。先持久化原名清单和会话，再允许修改任何路径。
+        Path world = store.saves(session.epoch()).resolve(session.folder());
+        byte[] manifest = SnapshotFiles.scan(world).encode();
+        LocalWorldSessionStore.atomicWrite(payload.resolve(SnapshotManifest.FILE_NAME), manifest);
+        String hash = SnapshotManifest.hash(manifest);
         return session.uploading(UUID.randomUUID().toString(), hash);
     }
 
@@ -103,14 +95,42 @@ final class SharedWorldSync {
         LocalWorldSessionStore store, WorldTransferProgress progress
     ) throws IOException {
         Path payload = store.transfer(session.epoch(), "upload");
-        // 先查询幂等提交结果；上次成功响应丢失时，不能重新取得锁或创建新上传 ID。
-        if (commitVersion(settings, user, session, "commit-status", session.uploadId(), session.manifestHash()) != null) {
+        if (session.stage() != LocalWorldSession.Stage.UPLOADING || !session.equals(store.read()))
+            throw new IOException("Upload intent was not persisted");
+        Path world = store.saves(session.epoch()).resolve(session.folder());
+        Path sealed = payload.resolve("world");
+        try {
+            // 断电可能发生在任意一次重命名之后。清单的摘要来自已经持久化的会话。
+            SnapshotPayload.recoverUpload(payload, session.manifestHash());
+            boolean published = commitVersion(settings, user, session, "commit-status",
+                session.uploadId(), session.manifestHash()) != null;
+            if (Files.exists(world, LinkOption.NOFOLLOW_LINKS)) {
+                checkUnlocked(world);
+                moveDirectory(world, sealed);
+            }
+            if (published && !SnapshotPayload.hasFiles(payload)) return;
+            checkUnlocked(sealed);
+            Files.deleteIfExists(sealed.resolve("session.lock"));
+            if (published) {
+                SnapshotPayload.verifyLocal(payload, session.manifestHash());
+            } else {
+                WorldOwnershipClient.command(settings, user, session, "stop", "BEGIN");
+                transferUpload(game, settings, user, session, payload, session.uploadId(), session.manifestHash(), false, progress);
+            }
             cacheSnapshot(store, session);
-            return;
+        } catch (IOException | RuntimeException failure) {
+            // 失败时还原工作存档，以便重试、导出或在任期失效后选择本地恢复。
+            try {
+                SnapshotPayload.recoverUpload(payload, session.manifestHash());
+                if (Files.notExists(world, LinkOption.NOFOLLOW_LINKS) && SnapshotPayload.hasFiles(payload)) {
+                    checkUnlocked(sealed);
+                    moveDirectory(sealed, world);
+                }
+            } catch (IOException recovery) {
+                failure.addSuppressed(recovery);
+            }
+            throw failure;
         }
-        WorldOwnershipClient.command(settings, user, session, "stop", "BEGIN");
-        transferUpload(game, settings, user, session, payload, session.uploadId(), session.manifestHash(), false, progress);
-        cacheSnapshot(store, session);
     }
 
     static LocalWorldSession confirmCheckpoint(ClientConnectionSettings settings, String user, LocalWorldSession session)
@@ -142,7 +162,7 @@ final class SharedWorldSync {
                                        WorldTransferProgress progress) throws IOException {
         JsonObject ticket = request(settings, user, session, checkpoint ? "checkpoint-upload" : "upload", id, null);
         progress.phase(VERIFYING);
-        run(game, settings, payload, ticket, true, hash, progress);
+        run(game, settings, payload, ticket, checkpoint ? Transfer.CHECKPOINT : Transfer.UPLOAD, hash, progress);
         progress.phase(PUBLISHING);
         Long version = commitVersion(settings, user, session, checkpoint ? "checkpoint-commit" : "commit", id, hash);
         if (version == null) throw new IOException("Invalid commit receipt");
@@ -151,34 +171,56 @@ final class SharedWorldSync {
 
     static void cacheSnapshot(LocalWorldSessionStore store, LocalWorldSession session) {
         try {
-            store.cache(session, "upload", session.manifestHash());
+            store.cacheUpload(session);
         } catch (IOException ignored) { /* 缓存索引失败不改变上传内容或所有权，仍可用固定快照重试。 */ }
     }
 
-    private static void seedCache(LocalWorldSessionStore store, Path payload) throws IOException {
+    private static void checkUnlocked(Path world) throws IOException {
+        SnapshotFiles.requireDirectory(world);
+        Path lock = world.resolve("session.lock");
+        if (Files.exists(lock, LinkOption.NOFOLLOW_LINKS)
+            && (!Files.isRegularFile(lock, LinkOption.NOFOLLOW_LINKS) || DirectoryLock.isLocked(world)))
+            throw new IOException("Cannot transfer a world in use");
+    }
+
+    private static void moveDirectory(Path source, Path target) throws IOException {
+        SnapshotFiles.requireDirectory(source);
+        SnapshotFiles.requireDirectory(target.getParent());
+        if (!Files.notExists(target, LinkOption.NOFOLLOW_LINKS)) throw new FileAlreadyExistsException(target.toString());
+        Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
+        SnapshotFiles.forceDirectory(source.getParent());
+        SnapshotFiles.forceDirectory(target.getParent());
+    }
+
+    private static void seedCache(LocalWorldSessionStore store, long epoch, Path payload) throws IOException {
         LocalWorldSessionStore.Cache cache;
-        Path marker = payload.resolveSibling(".import-seed");
-        String importedStamp;
         try {
             cache = store.cache();
-            if (cache == null || cache.payload().equals(payload)) return;
-            boolean existing = SnapshotPayload.hasFiles(payload);
-            if (existing && !cache.imported()) return;
-            importedStamp = cache.payload().getFileName() + ":" + cache.hash();
-            // 手动导入可替换旧的未完成下载；同一次导入只铺底一次，重试保留已经下载的新数据。
-            if (existing && Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)
-                && Files.size(marker) <= 256 && Files.readString(marker).equals(importedStamp)) return;
-            SnapshotPayload.verifyLocal(cache.payload(), cache.hash());
+            if (cache != null) {
+                if (cache.payload().equals(payload) || !cache.imported() && SnapshotPayload.hasFiles(payload)) return;
+                SnapshotFiles.requireDirectory(cache.payload());
+                // 只认已登记的清单。文件内容在移动后按服务器摘要校验，缓存命中只读一遍。
+                SnapshotManifest.read(cache.payload().resolve(SnapshotManifest.FILE_NAME), cache.hash());
+            }
         } catch (IOException ignored) {
-            return;
-        } // 失效缓存不影响权威存档，下次从服务器完整拉取。
-        Path temporary = Files.createTempDirectory(payload.getParent(), ".cache-seed-");
-        Path ready = temporary.resolve("ready");
-        SnapshotFiles.copyIsolated(cache.payload(), ready, false);
-        SnapshotPayload.verifyLocal(ready, cache.hash());
-        TransferWorkspace.installDownload(ready, payload);
-        if (cache.imported()) LocalWorldSessionStore.atomicWrite(marker, importedStamp);
-        LocalWorldCleanup.deleteTree(temporary);
+            return; // 无效缓存不影响全新下载。
+        }
+        if (cache == null && SnapshotPayload.hasFiles(payload)) return;
+        Path source = cache == null ? store.interruptedDownload(epoch) : cache.payload();
+        if (source == null) return;
+        // 只有已提交缓存、手动导入和从未进入游戏的下载区可用作增量基础。
+        boolean empty;
+        try (var children = Files.list(payload)) {
+            empty = children.findAny().isEmpty();
+        }
+        if (!empty) {
+            if (cache == null || !cache.imported()) return;
+            moveDirectory(payload, payload.resolveSibling(".partial-" + UUID.randomUUID()));
+        } else {
+            Files.delete(payload); // 仅移除空目录。
+        }
+        moveDirectory(source, payload);
+        if (cache != null) store.clearCacheIndex();
     }
 
     private static @Nullable Long commitVersion(ClientConnectionSettings settings, String user, LocalWorldSession session,
@@ -196,9 +238,11 @@ final class SharedWorldSync {
         }
     }
 
+    private enum Transfer { DOWNLOAD, UPLOAD, CHECKPOINT }
+
     private static void run(
         Path game, ClientConnectionSettings settings, Path payload,
-        JsonObject ticket, boolean upload, String hash, WorldTransferProgress progress
+        JsonObject ticket, Transfer transfer, String hash, WorldTransferProgress progress
     ) throws IOException {
         RsyncCommand command;
         try {
@@ -209,37 +253,30 @@ final class SharedWorldSync {
             }
             command = new RsyncCommand(ClientJson.requiredString(json, "host"), json.get("port").getAsBigDecimal().intValueExact(),
                 ClientJson.requiredString(json, "user"), arguments);
-            if (command.upload() != upload) throw new IllegalArgumentException();
+            boolean expectsUpload = transfer == Transfer.UPLOAD || transfer == Transfer.CHECKPOINT;
+            if (command.upload() != expectsUpload) throw new IllegalArgumentException();
         } catch (RuntimeException failure) {
             throw new IOException("Invalid rsync command from server");
         }
         var credentials = new RsyncTransfer.Credentials(ClientJson.requiredString(ticket, "privateKey"), ClientJson.requiredString(ticket, "hostPublicKey"));
         try (var work = TransferWorkspace.open(game, settings)) {
-            var tools = RsyncTools.prepare(work.root, settings.rsyncMode(), settings.rsyncPath(), settings.sshPath());
-            if (upload) {
-                SnapshotPayload.prepareUpload(payload, hash, work.payload);
-            } else {
-                SnapshotPayload.seedDownload(payload, work.payload);
-            }
-            progress.phase(TRANSFERRING);
+            Path toolsRoot = BundledRsync.needsShortPath(game) ? work.root : game;
+            var tools = RsyncTools.prepare(toolsRoot, settings.rsyncMode(), settings.rsyncPath(), settings.sshPath());
             RsyncTransfer.Result result;
             try {
-                result = RsyncTransfer.run(tools, command, credentials, work.payload, work.root, progress::update);
-            } catch (IOException failure) {
-                // 仅保留隔离下载区内的部分数据，重试前必须重新校验，永远不能当作工作存档。
-                if (!upload && SnapshotPayload.hasFiles(work.payload)) {
-                    try {
-                        TransferWorkspace.installDownload(work.payload, payload);
-                    } catch (IOException cleanup) {
-                        failure.addSuppressed(cleanup);
-                    }
+                switch (transfer) {
+                    case CHECKPOINT -> SnapshotPayload.verify(payload, hash);
+                    case UPLOAD -> SnapshotPayload.mapUpload(payload, hash);
+                    case DOWNLOAD -> SnapshotPayload.mapDownload(payload);
                 }
-                throw failure;
+                progress.phase(TRANSFERRING);
+                result = RsyncTransfer.run(tools, command, credentials, payload, work.root, progress::update);
+            } finally {
+                if (transfer == Transfer.UPLOAD) SnapshotPayload.recoverUpload(payload, hash);
             }
-            if (!upload) {
+            if (transfer == Transfer.DOWNLOAD) {
                 progress.phase(VERIFYING);
-                SnapshotPayload.finishDownload(work.payload, hash);
-                TransferWorkspace.installDownload(work.payload, payload);
+                SnapshotPayload.finishDownload(payload, hash);
             }
             WorldRelay.LOGGER.info("World save transfer completed: literalBytes={}, matchedBytes={}", result.literalBytes(), result.matchedBytes());
         }

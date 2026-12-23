@@ -79,7 +79,6 @@ public final class SnapshotPayload {
     static final class Writer {
         private final Path payload;
         private final boolean transfer;
-        // 下载铺底允许文件缺失，只需复制已有数据，不为未验证的缓存生成清单。
         private final List<SnapshotManifest.Entry> entries;
 
         Writer(Path payload, boolean transfer, List<SnapshotManifest.Entry> entries) {
@@ -89,13 +88,13 @@ public final class SnapshotPayload {
         }
 
         private String relative(Path path) throws IOException {
-            if (entries != null && entries.size() >= SnapshotManifest.MAX_ENTRIES) throw new IOException("Too many snapshot entries");
+            if (entries.size() >= SnapshotManifest.MAX_ENTRIES) throw new IOException("Too many snapshot entries");
             return payload.resolve(WORLD).relativize(path).toString().replace('\\', '/');
         }
 
         boolean directory(Path path) throws IOException {
             String name = relative(path);
-            if (entries != null) entries.add(new SnapshotManifest.Entry(name, true, 0, ""));
+            entries.add(new SnapshotManifest.Entry(name, true, 0, ""));
             // 超限目录只记在清单中，所有后代文件独立映射，空目录也能还原。
             return !transfer || !needsMapping(name);
         }
@@ -103,10 +102,6 @@ public final class SnapshotPayload {
         void file(Path path, SeekableByteChannel input, long size) throws IOException {
             String name = relative(path);
             Path target = payload.resolve(storedName(name, transfer));
-            if (entries == null) {
-                SnapshotFiles.copyFile(input, target, size, null);
-                return;
-            }
             var digest = SnapshotManifest.digest();
             SnapshotFiles.copyFile(input, target, size, digest);
             entries.add(new SnapshotManifest.Entry(name, false, size, HexFormat.of().formatHex(digest.digest())));
@@ -173,6 +168,7 @@ public final class SnapshotPayload {
     }
 
     /** 只在全新的目标中还原，不允许覆盖已存在的存档。 */
+    @SuppressWarnings("unused") // 共享源码在客户端单独编译，服务端 WorldBackups.exportSnapshot 调用此方法。
     public static void restore(Path source, String hash, Path target) throws IOException {
         var manifest = verify(source, hash);
         SnapshotFiles.requireDirectory(target.toAbsolutePath().getParent());
@@ -192,55 +188,121 @@ public final class SnapshotPayload {
         SnapshotFiles.verify(target, manifest);
     }
 
-    /** 在一次性下载目录中核验全部内容后再还原，仅移动发生映射的文件。 */
-    public static void finishDownload(Path payload, String hash) throws IOException {
-        var manifest = verify(payload, hash);
+    /** 上传只操作会话清单中已登记的路径，避免再扫描整棵目录，也不移动无法还原的新增文件。 */
+    public static void mapUpload(Path payload, String hash) throws IOException {
+        var manifest = verifyLocal(payload, hash);
+        var paths = new ArrayList<MappedPath>();
+        for (var entry : manifest.entries()) {
+            if (needsMapping(entry.path())) paths.add(new MappedPath(entry.path(), entry.directory()));
+        }
+        mapPaths(payload, paths);
+    }
+
+    /** 未完成的下载可能没有完整清单，或上次只还原了一部分，按实际目录继续。 */
+    @SuppressWarnings("NullableProblems")
+    public static void mapDownload(Path payload) throws IOException {
+        SnapshotFiles.requireDirectory(payload);
         Path world = payload.resolve(WORLD);
+        var paths = new ArrayList<MappedPath>();
+        if (Files.exists(world, LinkOption.NOFOLLOW_LINKS)) {
+            SnapshotFiles.requireDirectory(world);
+            Files.walkFileTree(world, new SimpleFileVisitor<>() {
+                private FileVisitResult add(Path path, boolean directory) throws IOException {
+                    String name = world.relativize(path).toString().replace(path.getFileSystem().getSeparator(), "/");
+                    if (needsMapping(name)) {
+                        if (paths.size() >= SnapshotManifest.MAX_ENTRIES) throw new IOException("Too many mapped entries");
+                        paths.add(new MappedPath(name, directory));
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+                    if (attrs.isOther() || attrs.isSymbolicLink()) throw new IOException("Invalid download directory");
+                    return add(dir, true);
+                }
+
+                @Override
+                public FileVisitResult visitFile(Path path, BasicFileAttributes attrs) throws IOException {
+                    if (!attrs.isRegularFile() || attrs.isOther()) throw new IOException("Nonregular download file");
+                    return add(path, false);
+                }
+            });
+        }
+        mapPaths(payload, paths);
+    }
+
+    private record MappedPath(String name, boolean directory) {}
+
+    private static void mapPaths(Path payload, List<MappedPath> paths) throws IOException {
+        Path world = payload.resolve(WORLD);
+        Path mapped = payload.resolve(MAPPED);
+        if (Files.notExists(mapped, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(mapped);
+        SnapshotFiles.requireDirectory(mapped);
+        Set<Path> changed = new LinkedHashSet<>();
+        // 两种来源都保证父目录在前，反向处理只会删除已被移空的目录。
+        for (var entry : paths.reversed()) {
+            Path path = world.resolve(entry.name());
+            SnapshotFiles.requireDirectory(path.getParent());
+            if (entry.directory()) {
+                SnapshotFiles.requireDirectory(path);
+                Files.delete(path);
+                changed.remove(path);
+            } else {
+                if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Missing snapshot file");
+                moveNew(path, file(payload, entry.name()));
+            }
+            changed.add(path.getParent());
+        }
+        SnapshotFiles.forceDirectory(mapped);
+        for (Path parent : changed) SnapshotFiles.forceDirectory(parent);
+        SnapshotFiles.forceDirectory(payload);
+    }
+
+    private static void moveNew(Path source, Path target) throws IOException {
+        if (!Files.notExists(target, LinkOption.NOFOLLOW_LINKS)) throw new FileAlreadyExistsException(target.toString());
+        Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    /** 下载必须先核验完整传输布局。上传中断则使用会话固定的清单，允许部分文件已恢复。 */
+    public static void finishDownload(Path payload, String hash) throws IOException {
+        restoreNames(payload, verify(payload, hash));
+    }
+
+    public static void recoverUpload(Path payload, String hash) throws IOException {
+        SnapshotFiles.requireDirectory(payload);
+        if (Files.notExists(payload.resolve(MAPPED), LinkOption.NOFOLLOW_LINKS)) return;
+        restoreNames(payload, SnapshotManifest.read(payload.resolve(SnapshotManifest.FILE_NAME), hash));
+    }
+
+    private static void restoreNames(Path payload, SnapshotManifest manifest) throws IOException {
+        Path world = payload.resolve(WORLD);
+        Path mapped = payload.resolve(MAPPED);
+        SnapshotFiles.requireDirectory(world);
+        SnapshotFiles.requireDirectory(mapped);
         var changed = new LinkedHashSet<Path>();
         for (var entry : manifest.entries()) {
             if (!needsMapping(entry.path())) continue;
             Path target = world.resolve(entry.path());
-            if (entry.directory()) Files.createDirectory(target);
-            else Files.move(file(payload, entry.path()), target);
+            SnapshotFiles.requireDirectory(target.getParent());
+            if (entry.directory()) {
+                if (Files.notExists(target, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(target);
+                SnapshotFiles.requireDirectory(target);
+            } else {
+                Path source = file(payload, entry.path());
+                if (Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) moveNew(source, target);
+                else if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS))
+                    throw new IOException("Missing mapped file");
+            }
             changed.add(target.getParent());
         }
-        Files.delete(payload.resolve(MAPPED));
         for (Path parent : changed.reversed()) SnapshotFiles.forceDirectory(parent);
+        Files.delete(mapped);
         SnapshotFiles.forceDirectory(payload);
     }
 
-    /** 断点副本已是传输格式。正常缓存按原名保存，只有独立工作区内的文件会改名。 */
-    public static void seedDownload(Path source, Path destination) throws IOException {
-        if (Files.isDirectory(source.resolve(MAPPED), LinkOption.NOFOLLOW_LINKS)) {
-            SnapshotFiles.copyIsolated(source, destination, false);
-            return;
-        }
-        SnapshotFiles.requireDirectory(source);
-        Files.createDirectory(destination);
-        Files.createDirectory(destination.resolve(MAPPED));
-        if (!hasFiles(source)) return;
-        SnapshotFiles.copyIsolated(source.resolve(WORLD), destination.resolve(WORLD), false, true,
-            new Writer(destination, true, null));
-        Path manifest = source.resolve(SnapshotManifest.FILE_NAME);
-        if (Files.isRegularFile(manifest, LinkOption.NOFOLLOW_LINKS)) {
-            try (var input = Files.newByteChannel(manifest, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
-                long size = input.size();
-                if (size <= SnapshotManifest.MAX_MANIFEST_BYTES)
-                    SnapshotFiles.copyFile(input, destination.resolve(SnapshotManifest.FILE_NAME), size, null);
-            }
-        }
-    }
-
-    public static void prepareUpload(Path local, String hash, Path destination) throws IOException {
-        SnapshotFiles.requireDirectory(local);
-        Path manifest = local.resolve(SnapshotManifest.FILE_NAME);
-        if (!Files.isRegularFile(manifest, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Missing local upload manifest");
-        SnapshotManifest.read(manifest, hash);
-        Files.createDirectory(destination);
-        if (!pack(local.resolve(WORLD), destination).equals(hash)) throw new IOException("Local upload snapshot changed");
-    }
-
     /** 服务端上传铺底使用独立副本，校验通过后才允许 rsync 修改。 */
+    @SuppressWarnings("unused") // 共享源码在客户端单独编译，服务端 WorldTransfers.begin 调用此方法。
     public static void copyVerified(Path source, String hash, Path destination) throws IOException {
         SnapshotFiles.copyIsolated(source, destination, false);
         verify(destination, hash);

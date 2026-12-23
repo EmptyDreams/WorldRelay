@@ -24,6 +24,12 @@ public final class BundledRsync {
     private BundledRsync() {
     }
 
+    /** Windows 可以读取长路径下的资源，但直接启动该路径下的 exe 会失败。 */
+    public static boolean needsShortPath(Path game) {
+        return !isNotSupportedPlatform()
+            && game.toAbsolutePath().normalize().resolve("worldrelay-tools/rsync.exe").toString().length() >= 260;
+    }
+
     public static boolean isNotSupportedPlatform() {
         return !isSupportedPlatform(System.getProperty("os.name", ""), System.getProperty("os.arch", ""));
     }

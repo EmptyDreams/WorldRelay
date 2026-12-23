@@ -155,7 +155,9 @@ final class LocalWorldFiles {
             Path working = store.root().resolve("work").resolve(Long.toString(session.epoch())).resolve("saves").resolve(session.folder());
             if (Files.exists(working, LinkOption.NOFOLLOW_LINKS)) return new ExportSource(working, null, true);
             if (session.stage() == LocalWorldSession.Stage.UPLOADING) {
-                return exportPayload(store.transfer(session.epoch(), "upload"), session.manifestHash());
+                Path payload = store.transfer(session.epoch(), "upload");
+                SnapshotPayload.recoverUpload(payload, session.manifestHash());
+                return exportPayload(payload, session.manifestHash());
             }
             throw new IOException("Unuploaded working save is unavailable");
         }

@@ -9,6 +9,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import top.kmar.mc.worldreplay.playerdata.SharedPlayerData;
 import top.kmar.mc.worldreplay.sync.RsyncMode;
+import top.kmar.worldrelay.snapshot.SnapshotFiles;
+import top.kmar.worldrelay.snapshot.SnapshotManifest;
 import top.kmar.worldrelay.snapshot.SnapshotPayload;
 
 import java.io.IOException;
@@ -168,8 +170,9 @@ class LocalWorldReplacementTest {
             assertEquals(7L, upload.baseVersion());
             assertNotEquals(fixture.previous.uploadId(), upload.uploadId());
             var payload = fixture.store.transfer(12, "upload");
-            SnapshotPayload.verifyLocal(payload, upload.manifestHash());
-            assertEquals("continued-progress", Files.readString(SnapshotPayload.file(payload, "level.dat")));
+            assertFalse(SnapshotPayload.hasFiles(payload));
+            SnapshotFiles.verify(target, SnapshotManifest.read(payload.resolve("manifest.bin"), upload.manifestHash()));
+            assertEquals("continued-progress", Files.readString(target.resolve("level.dat")));
         }
     }
 

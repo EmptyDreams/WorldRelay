@@ -7,9 +7,9 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 import top.kmar.mc.worldreplay.sync.RsyncMode;
-import top.kmar.worldrelay.snapshot.SnapshotFiles;
 import top.kmar.worldrelay.snapshot.SnapshotPayload;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -27,11 +27,14 @@ import static org.junit.jupiter.api.Assertions.*;
 class RsyncIntegrationTest {
 
     @TempDir
-    Path game;
+    Path fixture;
 
-    /** 通过真实 SSH/rsync 验证 A→B→A 增量交接、缓存修复、删除同步及旧副本保留。 */
+    private Path game;
+
+    /** 通过真实 SSH/rsync 验证 A→B→A 增量交接、路径恢复、删除同步及同一文件复用。 */
     @Test
     void handsOverCompleteWorldWithRealSshIncrementalTransfersAndCachedDownload() throws Exception {
+        game = Files.createDirectories(fixture.resolve("长路径 O'Brien " + "nested/".repeat(37)));
         String suffix = UUID.randomUUID().toString();
         String alice = "SyncAlice-" + suffix, bob = "SyncBob-" + suffix;
         int registrationPort = Integer.parseInt(System.getenv("WORLDRELAY_SYNC_TEST_REGISTRATION_PORT"));
@@ -54,20 +57,43 @@ class RsyncIntegrationTest {
         Files.createDirectories(original.resolve("模组数据/空目录"));
         Files.writeString(original.resolve("模组数据/列车.dat"), "train-one");
         Files.writeString(original.resolve("delete-on-next-handover.dat"), "obsolete");
+        String overflow = "data/" + "存".repeat(86) + ".nbt";
+        Files.createDirectories(original.resolve("data"));
+        Path identity = Files.createLink(fixture.resolve("identity"), Files.writeString(original.resolve(overflow), "oversized"));
+        Files.writeString(original.resolve("session.lock"), "old");
         confirm(settingsA, alice, a);
         var uploadA = SharedWorldSync.prepareUpload(a.with(LocalWorldSession.Stage.STOPPED, "world"), storeA);
         storeA.write(uploadA);
+        // 用拒绝 rsync 参数的本地程序模拟子进程失败。归还同一个世界，且只恢复已映射的文件。
+        String failing = Path.of(System.getProperty("java.home"), "bin/java.exe").toString();
+        var broken = new ClientConnectionSettings(settingsA.serverAddress(), settingsA.serverPort(), settingsA.token(),
+            RsyncMode.CUSTOM, failing, failing, settingsA.temporaryDirectory());
+        var progress = new WorldTransferProgress();
+        var failure = assertThrows(IOException.class, () -> SharedWorldSync.upload(game, broken, alice, uploadA, storeA, progress));
+        assertEquals(WorldTransferProgress.Phase.TRANSFERRING, progress.state().phase(), failure::toString);
+        assertEquals(uploadA, storeA.read());
+        assertNull(storeA.cache());
+        assertTrue(Files.isSameFile(identity, original.resolve(overflow)));
+        assertFalse(Files.exists(storeA.transfer(a.epoch(), "upload").resolve("mapped")));
         SharedWorldSync.upload(game, settingsA, alice, uploadA, storeA);
+
+        var cache = storeA.cache();
+        assertNotNull(cache);
+        assertTrue(Files.isSameFile(identity, cache.payload().resolve("world").resolve(overflow)));
+        assertFalse(Files.exists(cache.payload().resolve("mapped")));
 
         var b = acquire(settingsB, bob, world);
         assertEquals(1L, b.baseVersion());
         b = b.with(LocalWorldSession.Stage.DOWNLOADING, "world");
+        storeB.write(b);
         Path bWorld = SharedWorldSync.download(game, settingsB, bob, b, storeB);
         assertArrayEquals(chunks, Files.readAllBytes(bWorld.resolve("region/r.0.0.mca")));
+        assertEquals("oversized", Files.readString(bWorld.resolve(overflow)));
+        assertFalse(Files.exists(bWorld.resolve("session.lock")));
         assertEquals("train-one", Files.readString(bWorld.resolve("模组数据/列车.dat")));
         assertTrue(Files.isDirectory(bWorld.resolve("模组数据/空目录")));
-        // 下载密钥已被撤销；破坏下载缓存后重试，必须签发新密钥并重新修复、校验缓存。
-        Files.writeString(SnapshotPayload.file(storeB.transfer(b.epoch(), "download"), "level.dat"), "corrupt-cache");
+        // 收到完整存档后重试可直接校验工作目录，绝不能向已经打开过的世界下载。
+        assertFalse(SnapshotPayload.hasFiles(storeB.transfer(b.epoch(), "download")));
         assertEquals(bWorld, SharedWorldSync.download(game, settingsB, bob, b, storeB));
         for (int index = 1024 * 1024; index < 1024 * 1024 + 4096; index++) {
             chunks[index] ^= 0x5a;
@@ -84,12 +110,14 @@ class RsyncIntegrationTest {
 
         var nextA = acquire(settingsA, alice, world).with(LocalWorldSession.Stage.DOWNLOADING, "world");
         assertEquals(2L, nextA.baseVersion());
+        storeA.write(nextA);
         Path latest = SharedWorldSync.download(game, settingsA, alice, nextA, storeA);
         assertArrayEquals(chunks, Files.readAllBytes(latest.resolve("region/r.0.0.mca")));
         assertEquals("train-two", Files.readString(latest.resolve("模组数据/列车.dat")));
         assertFalse(Files.exists(latest.resolve("delete-on-next-handover.dat")));
-        assertEquals("train-one", Files.readString(original.resolve("模组数据/列车.dat")));
-        assertNotEquals(SnapshotFiles.hashFile(original.resolve("region/r.0.0.mca")), SnapshotFiles.hashFile(latest.resolve("region/r.0.0.mca")));
+        assertFalse(Files.exists(original));
+        assertTrue(Files.isSameFile(identity, latest.resolve(overflow)));
+        assertFalse(SnapshotPayload.hasFiles(storeA.transfer(nextA.epoch(), "download")));
         // 最后从未启动游戏，仅在这个隔离服务中提交已下载的完整快照以完成清理。
         confirm(settingsA, alice, nextA);
         var finalUpload = SharedWorldSync.prepareUpload(nextA.with(LocalWorldSession.Stage.STOPPED, "world"), storeA);
@@ -104,7 +132,7 @@ class RsyncIntegrationTest {
 
     private ClientConnectionSettings settings(String token) {
         return new ClientConnectionSettings("http://127.0.0.1", Integer.parseInt(System.getenv("WORLDRELAY_SYNC_TEST_API_PORT")), token,
-            RsyncMode.BUNDLED, "", "");
+            RsyncMode.BUNDLED, "", "", fixture.resolve("temp").toString());
     }
 
     private LocalWorldSession acquire(ClientConnectionSettings settings, String user, String world) throws Exception {

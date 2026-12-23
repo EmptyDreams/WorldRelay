@@ -24,6 +24,8 @@ public final class ClientRsync {
 
     @SubscribeEvent
     public static void onClientSetup(FMLClientSetupEvent event) {
+        // 游戏实例路径过长时，内置可执行文件在真正传输时才提取到私有短目录。
+        if (BundledRsync.needsShortPath(FMLPaths.GAMEDIR.get())) return;
         prepare().whenComplete((tools, error) -> {
             if (error instanceof CompletionException && error.getCause() instanceof UnsupportedOperationException) {
                 WorldRelay.LOGGER.info("No bundled rsync for this platform; a custom path can be configured in settings");

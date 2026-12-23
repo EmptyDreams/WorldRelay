@@ -3,7 +3,9 @@ package top.kmar.mc.worldreplay.client;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import org.jetbrains.annotations.Nullable;
 import top.kmar.mc.worldreplay.WorldRelay;
+import top.kmar.worldrelay.snapshot.SnapshotFiles;
 import top.kmar.worldrelay.snapshot.SnapshotManifest;
 import top.kmar.worldrelay.snapshot.SnapshotPayload;
 
@@ -93,6 +95,34 @@ final class LocalWorldSessionStore {
         return path;
     }
 
+    /** 预约取消后重试会取得新任期。只有 download/world 仍在时，才是未交给游戏的断点。 */
+    @Nullable Path interruptedDownload(long epoch) throws IOException {
+        Path work = root.resolve("work");
+        SnapshotFiles.requireDirectory(work);
+        long latest = 0;
+        Path result = null;
+        try (var entries = Files.newDirectoryStream(work)) {
+            for (Path entry : entries) {
+                long previous;
+                try {
+                    previous = Long.parseLong(entry.getFileName().toString());
+                } catch (NumberFormatException ignored) {
+                    continue;
+                }
+                if (previous <= latest || previous >= epoch) continue;
+                SnapshotFiles.requireDirectory(entry);
+                Path download = entry.resolve("download");
+                if (Files.notExists(download, LinkOption.NOFOLLOW_LINKS)) continue;
+                SnapshotFiles.requireDirectory(download);
+                if (SnapshotPayload.hasFiles(download)) {
+                    latest = previous;
+                    result = download;
+                }
+            }
+        }
+        return result;
+    }
+
     Path checkpoint(long epoch, String id) throws IOException {
         if (epoch < 1 || !UUID.fromString(id).toString().equals(id)) throw new IOException("Invalid checkpoint path");
         Path checkpoint = root.resolve("work").resolve(Long.toString(epoch)).resolve("checkpoint-" + id);
@@ -119,12 +149,17 @@ final class LocalWorldSessionStore {
         }
     }
 
-    void cache(LocalWorldSession session, String direction, String hash) throws IOException {
+    void cacheUpload(LocalWorldSession session) throws IOException {
         JsonObject json = new JsonObject();
         json.addProperty("epoch", session.epoch());
-        json.addProperty("direction", direction);
-        json.addProperty("hash", hash);
+        json.addProperty("direction", "upload");
+        json.addProperty("hash", session.manifestHash());
         atomicWrite(root.resolve("cache.json"), json.toString());
+    }
+
+    void clearCacheIndex() throws IOException {
+        Files.deleteIfExists(root.resolve("cache.json"));
+        SnapshotFiles.forceDirectory(root);
     }
 
     void cacheImported(String id, String hash) throws IOException {
@@ -155,7 +190,7 @@ final class LocalWorldSessionStore {
                 if ((latest == null || !latest.payload().equals(uploaded) || !latest.hash().equals(session.manifestHash()))
                     && SnapshotPayload.hasFiles(uploaded)) {
                     SnapshotManifest.read(uploaded.resolve(SnapshotManifest.FILE_NAME), session.manifestHash());
-                    cache(session, "upload", session.manifestHash());
+                    cacheUpload(session);
                     latest = cache();
                 }
             }
@@ -233,6 +268,10 @@ final class LocalWorldSessionStore {
     }
 
     static void atomicWrite(Path target, String value) throws IOException {
+        atomicWrite(target, value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static void atomicWrite(Path target, byte[] value) throws IOException {
         createDirectories(target.getParent());
         if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Recovery target is not regular");
@@ -240,7 +279,7 @@ final class LocalWorldSessionStore {
         Path temporary = Files.createTempFile(target.getParent(), ".session-", ".tmp");
         try {
             try (var channel = FileChannel.open(temporary, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-                ByteBuffer bytes = StandardCharsets.UTF_8.encode(value);
+                ByteBuffer bytes = ByteBuffer.wrap(value);
                 while (bytes.hasRemaining()) {
                     // 写入量由缓冲区位置推进记录，循环继续处理部分写入。
                     //noinspection ResultOfMethodCallIgnored
@@ -249,6 +288,7 @@ final class LocalWorldSessionStore {
                 channel.force(true);
             }
             Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            SnapshotFiles.forceDirectory(target.getParent());
         } finally {
             Files.deleteIfExists(temporary);
         }

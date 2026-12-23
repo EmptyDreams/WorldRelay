@@ -809,8 +809,6 @@ public final class SharedWorldCreation {
                         try (DirectoryLock ignored = DirectoryLock.create(worldDirectory)) {
                             save(SharedWorldSync.prepareUpload(session, store));
                         }
-                        SharedWorldSync.cacheSnapshot(store, session);
-                        store.cleanupAfterCheckpoint();
                     }
                     // 请求丢失时可重复 BEGIN；在上传前明确撤下房主端点。
                     // UPLOADING 的提交可能早已成功，故先由同步层查询结果，再决定是否上传。
@@ -829,7 +827,7 @@ public final class SharedWorldCreation {
                         offerReplacement(parent, settings, user, store, session);
                         return;
                     }
-                    WorldRelay.LOGGER.warn("Shared world upload did not complete; snapshot, ownership and retry identity are retained", failure);
+                    WorldRelay.LOGGER.warn("Shared world upload did not complete; local save, ownership and retry identity are retained", failure);
                     Minecraft.getInstance().execute(() -> {
                         busy = false;
                         finishMessage = transferError(failure, "upload_failed");
@@ -1009,7 +1007,7 @@ public final class SharedWorldCreation {
         });
     }
 
-    /** Mixin 只报告正常返回；实际复制还要等待服务器线程真正退出。 */
+    /** Mixin 只报告正常返回；实际同步还要等待服务器线程真正退出。 */
     public static void saved(MinecraftServer server) {
         Creation creation = matching(server);
         if (creation != null) creation.saveReturned = true;

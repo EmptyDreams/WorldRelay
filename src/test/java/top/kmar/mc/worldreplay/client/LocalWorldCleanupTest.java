@@ -64,7 +64,7 @@ class LocalWorldCleanupTest {
         var other = store("https://relay:443", id());
         Path otherWorld = saved(other, 1, "unrelated-world");
         var committed = session(2, LocalWorldSession.Stage.COMMITTED).uploading(id(), hash).with(LocalWorldSession.Stage.COMMITTED, "world");
-        store.cache(committed, "upload", hash);
+        store.cacheUpload(committed);
         store.write(committed);
         store.cleanupAfterCheckpoint();
         assertEquals(committed, store.read());
@@ -90,9 +90,8 @@ class LocalWorldCleanupTest {
             game.resolve("rsync").toString(), game.resolve("ssh").toString());
         var store = store(settings.serverUri().toString(), world);
         Path failed = saved(store, 1, "failed-progress");
-        var oldSession = session(1, LocalWorldSession.Stage.UPLOADING);
         String oldHash = payload(store, 1, "upload", failed);
-        store.cache(oldSession, "upload", oldHash);
+        store.cacheUpload(session(1, LocalWorldSession.Stage.UPLOADING).uploading(id(), oldHash));
         Path current = saved(store, 2, "server-progress");
         String hash = payload(store, 2, "download", current);
         Files.writeString(current.resolve("level.dat"), "incorrect-copy");
@@ -123,9 +122,7 @@ class LocalWorldCleanupTest {
             Files.writeString(current.resolve("level.dat"), "server-progress");
             assertEquals(current, SharedWorldSync.download(game, settings, "Dev", downloading, store));
             assertFalse(Files.exists(failed.getParent().getParent()));
-            var newCache = store.cache();
-            assertNotNull(newCache);
-            assertEquals(hash, newCache.hash());
+            assertNull(store.cache()); // 本任期的工作存档不会作为可覆盖的下载缓存。
             assertEquals("server-progress", Files.readString(current.resolve("level.dat")));
         } finally {
             server.stop(0);
@@ -138,7 +135,8 @@ class LocalWorldCleanupTest {
         var store = store("https://relay:443", world);
         Path older = saved(store, 1, "cached-progress");
         String oldHash = payload(store, 1, "upload", older);
-        store.cache(session(1, LocalWorldSession.Stage.COMMITTED), "upload", oldHash);
+        store.cacheUpload(session(1, LocalWorldSession.Stage.UPLOADING).uploading(id(), oldHash)
+            .with(LocalWorldSession.Stage.COMMITTED, "world"));
         Path current = saved(store, 2, "retry-progress");
         String hash = payload(store, 2, "upload", current);
         var uploading = session(2, LocalWorldSession.Stage.UPLOADING).uploading(id(), hash);
@@ -168,7 +166,7 @@ class LocalWorldCleanupTest {
         Path current = saved(store, 2, "committed-progress");
         String hash = payload(store, 2, "upload", current);
         var committed = session(2, LocalWorldSession.Stage.COMMITTED).uploading(id(), hash).with(LocalWorldSession.Stage.COMMITTED, "world");
-        store.cache(committed, "upload", hash);
+        store.cacheUpload(committed);
         store.write(committed);
         try (DirectoryLock ignored = DirectoryLock.create(old)) {
             store.cleanupAfterCheckpoint();
@@ -195,7 +193,7 @@ class LocalWorldCleanupTest {
         Path current = saved(store, 2, "committed-progress");
         String hash = payload(store, 2, "upload", current);
         var committed = session(2, LocalWorldSession.Stage.COMMITTED).uploading(id(), hash).with(LocalWorldSession.Stage.COMMITTED, "world");
-        store.cache(committed, "upload", hash);
+        store.cacheUpload(committed);
         store.write(committed);
         store.cleanupAfterCheckpoint();
         assertEquals("outside-progress", Files.readString(external.resolve("keep")));

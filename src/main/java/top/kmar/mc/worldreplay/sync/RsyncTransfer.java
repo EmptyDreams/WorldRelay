@@ -95,7 +95,14 @@ public final class RsyncTransfer {
                 + "  ConnectTimeout 10\n  ServerAliveInterval 15\n  ServerAliveCountMax 3\n"
                 + "  PasswordAuthentication no\n  KbdInteractiveAuthentication no\n  LogLevel ERROR\n", posix);
             List<String> command = command(tools, transfer, config);
-            ProcessBuilder builder = new ProcessBuilder(command).directory(payload.toFile()).redirectErrorStream(true);
+            Path workingDirectory = payload;
+            if (java.io.File.separatorChar == '\\' && payload.toAbsolutePath().toString().length() >= 260) {
+                // Windows 创建进程时限制工作目录的长度。用短目录启动，单独传入 Cygwin 本地路径。
+                workingDirectory = temporaryRoot;
+                command = new ArrayList<>(command);
+                command.set(command.size() - (transfer.upload() ? 2 : 1), cygwinDirectory(payload));
+            }
+            ProcessBuilder builder = new ProcessBuilder(command).directory(workingDirectory.toFile()).redirectErrorStream(true);
             builder.environment().put("LC_ALL", "C");
             // 不让用户环境中的 rsync 配置覆盖显式选择的 SSH 程序或隐藏参数。
             builder.environment().keySet().removeIf(name -> name.startsWith("RSYNC_"));
@@ -134,6 +141,14 @@ public final class RsyncTransfer {
             }
             Files.deleteIfExists(secret);
         }
+    }
+
+    private static String cygwinDirectory(Path directory) throws IOException {
+        String path = directory.toAbsolutePath().normalize().toString().replace('\\', '/');
+        if (path.matches("[A-Za-z]:/.*"))
+            return "/cygdrive/" + Character.toLowerCase(path.charAt(0)) + path.substring(2) + "/";
+        if (path.startsWith("//")) return path + "/";
+        throw new IOException("Unsupported rsync directory");
     }
 
     static List<String> command(BundledRsync.Executables tools, RsyncCommand transfer, Path config) throws IOException {
