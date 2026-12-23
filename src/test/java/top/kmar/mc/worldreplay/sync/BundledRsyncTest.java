@@ -36,6 +36,8 @@ class BundledRsyncTest {
         assertTrue(Files.size(tools.ssh()) > 0);
         assertTrue(Files.isRegularFile(tools.rsync().resolveSibling("COPYING.txt")));
         assertTrue(Files.isRegularFile(tools.rsync().resolveSibling("NOTICE-ssh.txt")));
+        assertTrue(Files.isRegularFile(tools.rsync().resolveSibling("NOTICE-runtime.txt")));
+        assertTrue(Files.isRegularFile(tools.rsync().resolveSibling("cygwin1.dll")));
         assertTrue(Files.isRegularFile(tools.rsync().resolveSibling("RELEASE-NOTES.txt")));
         assertFalse(Files.exists(tools.rsync().resolveSibling("setup-windows-rsync.ps1")));
         assertEquals("do not change", Files.readString(mods.resolve("existing-mod.jar")));
@@ -71,12 +73,16 @@ class BundledRsyncTest {
         Files.write(tools.rsync(), modified);
         Files.setLastModifiedTime(tools.rsync(), originalTime);
         Files.delete(tools.ssh());
+        Path runtime = tools.rsync().resolveSibling("cygwin1.dll");
+        byte[] expected = Files.readAllBytes(runtime);
+        Files.writeString(runtime, "bad dll");
         Path notice = tools.rsync().resolveSibling("NOTICE-ssh.txt");
         Files.delete(notice);
 
         assertEquals(tools, extract(temporary));
 
         assertArrayEquals(original, Files.readAllBytes(tools.rsync()));
+        assertArrayEquals(expected, Files.readAllBytes(runtime));
         assertTrue(Files.size(tools.ssh()) > 0);
         assertTrue(Files.isRegularFile(notice));
     }

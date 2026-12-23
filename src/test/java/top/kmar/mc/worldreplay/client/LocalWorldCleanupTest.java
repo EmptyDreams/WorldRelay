@@ -47,7 +47,7 @@ class LocalWorldCleanupTest {
 
     private static String payload(LocalWorldSessionStore store, long epoch, String direction, Path source) throws IOException {
         Path payload = store.transfer(epoch, direction);
-        return SnapshotPayload.pack(source, payload);
+        return SnapshotPayload.packLocal(source, payload);
     }
 
     /** 提交成功后只留下最新增量缓存，清除旧任期、当前工作目录和多余临时副本，其他世界不受影响。 */
@@ -79,7 +79,7 @@ class LocalWorldCleanupTest {
         assertEquals("unrelated-world", Files.readString(otherWorld.resolve("level.dat")));
         var cache = store.cache();
         assertNotNull(cache);
-        SnapshotPayload.verify(cache.payload(), cache.hash());
+        SnapshotPayload.verifyLocal(cache.payload(), cache.hash());
     }
 
     /** 下载目标校验失败时保留失败存档和旧缓存，完整新副本成功后才替换索引并删除旧数据。 */

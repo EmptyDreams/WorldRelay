@@ -25,7 +25,7 @@ class RsyncTransferTest {
     void uploadAndDownloadUseDeltaChecksumsDeletionAndExplicitSshWithSpaces() throws Exception {
         var tools = new BundledRsync.Executables(root.resolve("工具 目录/rsync.exe"), root.resolve("SSH 目录/ssh.exe"));
         var upload = RsyncCommand.create("2001:db8::1", 2222, "work", true);
-        var push = RsyncTransfer.command(tools, upload, root.resolve("用户 配置/ssh.conf"));
+        var push = RsyncTransfer.command(tools, upload, root.resolve("用户 O'Brien/ssh.conf"));
         assertTrue(push.contains("--no-whole-file"));
         assertTrue(push.contains("--checksum"));
         assertTrue(push.contains("--delete-delay"));
@@ -36,7 +36,8 @@ class RsyncTransferTest {
         assertFalse(push.contains("--inplace"));
         assertEquals("./", push.get(push.size() - 2));
         assertEquals("work@[2001:db8::1]:./", push.getLast());
-        assertTrue(push.get(push.indexOf("-e") + 1).contains("SSH 目录/ssh.exe\" -F \""));
+        assertTrue(push.get(push.indexOf("-e") + 1).contains("SSH 目录/ssh.exe' -F '"));
+        assertTrue(push.get(push.indexOf("-e") + 1).contains("用户 O''Brien/ssh.conf' -p 2222"));
         var pull = RsyncTransfer.command(tools, RsyncCommand.create("2001:db8::1", 2222, "work", false), root.resolve("ssh.conf"));
         assertTrue(pull.contains("--info=progress2"));
         assertTrue(pull.contains("--outbuf=N"));

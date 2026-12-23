@@ -74,11 +74,6 @@ class WorldTransfersTest {
                 Path item = SnapshotPayload.file(payload, entry.path());
                 if (Files.exists(item)) {
                     entries.add(new SnapshotManifest.Entry(entry.path(), false, Files.size(item), SnapshotFiles.hashFile(item)));
-                } else if (Files.isDirectory(item.getParent())) {
-                    try (var children = Files.list(item.getParent())) {
-                        if (children.findAny().isPresent()) continue;
-                    }
-                    Files.delete(item.getParent());
                 }
             }
         }
@@ -88,7 +83,7 @@ class WorldTransfersTest {
     }
 
     @Test
-    void flatUploadIsPrivateAndSeedsVerifiedDownload() throws Exception {
+    void mappedUploadIsPrivateAndDownloadOnlyReadsTheVerifiedSnapshot() throws Exception {
         try (var users = users(); var worlds = WorldStore.open(root.resolve("worlds"))) {
             var transfers = new WorldTransfers(worlds, users, ssh());
             String world = create(worlds), id = id();
@@ -96,7 +91,7 @@ class WorldTransfersTest {
             worlds.stop(world, alice, BEGIN, null);
             transfers.begin(world, alice, null, id, true);
             Path incoming = payload(world, alice, id);
-            Files.delete(incoming.resolve("files")); // 模拟 rsync 填入完整负载。
+            Files.delete(incoming.resolve("world")); // 模拟 rsync 填入完整负载。
             Path source = Files.createDirectory(root.resolve("original"));
             Files.writeString(source.resolve("level.dat"), "first");
             Files.createDirectories(source.resolve("mod/empty"));
@@ -113,10 +108,61 @@ class WorldTransfersTest {
             assertTrue(SnapshotPayload.hasFiles(committed));
             SnapshotPayload.verify(committed, hash);
             String get = id();
-            transfers.begin(world, bob, 1L, get, false);
+            Path extra = Files.writeString(committed.resolve("extra"), "must not be exposed");
+            assertThrows(IOException.class, () -> transfers.begin(world, bob, 1L, get, false));
+            assertFalse(Files.readString(ssh().authorizedKeysFile()).contains(" worldrelay-transfer:"));
+            Files.delete(extra);
+            assertThrows(IOException.class, () -> users.issueTransferKey("Bob", id(), committed, false));
+            assertThrows(IOException.class, () -> users.issueTransferKey("Bob", id(), committed, true));
+            var ticket = transfers.begin(world, bob, 1L, get, false);
+            assertEquals(hash, ticket.manifestHash());
+            assertFalse(ticket.rsyncCommand().upload());
+            String grant = Files.readString(ssh().authorizedKeysFile());
+            assertTrue(grant.contains(" -ro "));
+            assertFalse(grant.contains(" -wo "));
+            assertTrue(grant.contains(committed.toRealPath().toString()));
             Path dir = payload(world, bob, get).getParent().getParent();
-            SnapshotPayload.verify(dir.resolve("download-" + get + "/payload"), hash);
-            assertFalse(Files.exists(committed.resolve("world")));
+            assertFalse(Files.exists(dir));
+            transfers.closeDownload(world, bob, get);
+            transfers.closeDownload(world, bob, get);
+            assertFalse(Files.readString(ssh().authorizedKeysFile()).contains(ticket.transferId()));
+            SnapshotPayload.verify(committed, hash);
+            assertEquals("first", Files.readString(committed.resolve("world/level.dat")));
+            assertTrue(Files.isDirectory(committed.resolve("world/mod/empty")));
+        }
+    }
+
+    @Test
+    void protectsOnlyTheDownloadedVersionUntilTheLastKeyIsRevoked() throws Exception {
+        var data = BackupTestWorld.create(root.resolve("worlds"));
+        try (var users = users(); var worlds = WorldStore.open(data.root());
+             var retention = new WorldRetention(worlds, ssh().transferDirectory(),
+                 new RetentionConfig(1, 0, 24, 0, 60, java.time.ZoneOffset.UTC))) {
+            var transfers = new WorldTransfers(worlds, users, ssh(), retention);
+            var bob = acquire(worlds, data.world(), "Bob");
+            assertThrows(WorldAccessException.class, () -> transfers.begin(data.world(), bob, 1L, id(), false));
+            users.setEnabled("Bob", false);
+            assertThrows(IOException.class, () -> transfers.begin(data.world(), bob, 2L, id(), false));
+            users.setEnabled("Bob", true);
+            String first = id(), second = id();
+            transfers.begin(data.world(), bob, 2L, first, false);
+            transfers.begin(data.world(), bob, 2L, second, false);
+            transfers.begin(data.world(), bob, 2L, second, false); // 换发同一凭据不能泄漏引用
+            assertFalse(Files.exists(ssh().transferDirectory()));
+            transfers.closeDownload(data.world(), bob, first);
+            worlds.stop(data.world(), bob, BEGIN, 2L);
+            worlds.prepareTransfer(data.world(), bob, 2L, true);
+            Path candidate = worlds.candidateDirectory(data.world(), bob).resolve("payload");
+            String hash = BackupTestWorld.level(candidate, "third");
+            worlds.publishSnapshot(data.world(), bob, 2L, id(), hash, candidate);
+            retention.sweep();
+            assertFalse(Files.exists(data.snapshot(data.first())));
+            assertTrue(Files.isDirectory(data.snapshot(data.second())));
+            var deletion = retention.previewBackupDeletion(data.world(), 2L);
+            assertEquals("BACKUP_PROTECTED", assertThrows(WorldAccessException.class, () -> retention.deleteBackup(deletion)).code());
+            users.setEnabled("Bob", false);
+            retention.sweep();
+            assertFalse(Files.exists(data.snapshot(data.second())));
         }
     }
 
@@ -129,7 +175,7 @@ class WorldTransfersTest {
         Files.writeString(world.resolve("dimensions/mod/moon/region/r.0.0.mca"), "blocks-and-entities");
         Files.createDirectories(world.resolve("unknown-mod/empty"));
         Files.writeString(world.resolve("unknown-mod/train.dat"), "train-one");
-        Files.delete(payload.resolve("files"));
+        Files.delete(payload.resolve("world"));
         SnapshotPayload.pack(world, payload);
     }
 

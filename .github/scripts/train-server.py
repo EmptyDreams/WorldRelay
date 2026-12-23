@@ -25,32 +25,47 @@ spec = importlib.util.spec_from_file_location("smoke_server", Path(__file__).wit
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
 
+# 只使用 BMP 字符，保证 UTF-8 与 Java writeUTF 的编码一致。
+LIMIT_NAME = "data/" + "存" * 85
+LONG_NAME = LIMIT_NAME + "a"
+LONG_DIRECTORY = "模" * 86 + "/nested/data.bin"
+# 前 16 段各 191 字节，最后一级父目录为 3071 字节，文件因总长度超限才映射。
+LONG_PATH = ("路" * 63 + "ab/") * 16 + "state.dat"
+MAPPED_FILES = (LONG_NAME, LONG_DIRECTORY, LONG_PATH)
+
 
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
 
 
+def check_sample_paths():
+    require(len(Path(LIMIT_NAME).name.encode()) == 255 and len(Path(LONG_NAME).name.encode()) == 256,
+            "Expected 255-byte and 256-byte filenames")
+    require(len(Path(LONG_DIRECTORY).parts[0].encode()) > 255, "Expected an oversized directory name")
+    require(all(len(part.encode()) <= 255 for part in Path(LONG_PATH).parts)
+            and len(Path(LONG_PATH).parent.as_posix().encode()) <= 3072 < len(LONG_PATH.encode()),
+            "Only the full file path should exceed the 3072-byte limit")
+
+
+def disk_path(path):
+    # Windows 本机预检需要让 Python 能创建、枚举和清理超过 MAX_PATH 的真实父目录。
+    return Path("\\\\?\\" + str(path)) if os.name == "nt" else path
+
+
+def needs_mapping(name):
+    return len(name.encode()) > 3072 or any(len(part.encode()) > 255 for part in name.split("/"))
+
+
 def payload_file(payload, name):
-    # 与 SnapshotPayload.file 一致，按逻辑路径而非内容分桶。
-    key = hashlib.sha256(name.encode("utf-8")).hexdigest()
-    return payload / "files" / key[:2] / key[2:]
+    if needs_mapping(name):
+        return payload / "mapped" / hashlib.sha256(name.encode()).hexdigest()
+    return payload / "world" / name
 
 
-def remove_payload_file(path):
-    # flat-v1 校验也会拒绝清单之外的空桶。
-    path.unlink()
-    if not any(path.parent.iterdir()):
-        path.parent.rmdir()
-
-
-def manifest_bytes(files):
-    # 测试数据的路径只用 BMP 字符，其 UTF-8 与 Java writeUTF 的编码一致。
-    directories = {"empty-directory"}
-    for name in files:
-        directories.update(parent.as_posix() for parent in Path(name).parents if parent != Path("."))
+def manifest_bytes(files, directories):
     entries = sorted(directories | files.keys())
-    result = bytearray(struct.pack(">II", 0x57525332, len(entries)))
+    result = bytearray(struct.pack(">II", 0x57525333, len(entries)))
     for path in entries:
         name = path.encode()
         directory = path in directories
@@ -61,10 +76,12 @@ def manifest_bytes(files):
     return bytes(result)
 
 
-def write_snapshot(payload, world_id, revision):
+def write_snapshot(payload, world_id, revision, *, checkpoint=False):
+    (payload / "mapped").mkdir(exist_ok=True)
     files = {
         "level.dat": f"synthetic-training-level-{revision}".encode(),
         "data/地图.dat": bytes(range(256)) * (1024 + revision),
+        LIMIT_NAME: b"255 bytes",
         "region/r.0.0.mca": bytes(range(255, -1, -1)) * 2048,
         "DIM-1/region/r.0.0.mca": b"nether" * 4096,
         "dimensions/training/moon/data/state.dat": b"mod-persistent-data" * 1024,
@@ -73,17 +90,27 @@ def write_snapshot(payload, world_id, revision):
         "advancements/progress.json": b'{"training":{"done":true}}',
         "zero.bin": b"",
     }
+    # 在线检查点先走普通目录，后续上传在此基础上增加映射文件。
+    if not checkpoint:
+        files[LONG_NAME] = f"overflow-{revision}".encode()
+        files[LONG_DIRECTORY] = b"long directory"
+        files[LONG_PATH] = f"deep-{revision}".encode()
     for region in range(1, 5):
         files[f"region/r.{region}.0.mca"] = bytes([region]) * (1024 * 1024)
     for index in range(24):
         files[f"dimensions/training/moon/poi/p.{index}.dat"] = f"fixture-{index}\n".encode()
     if revision == 1:
         files["deleted-next-version.txt"] = b"delete this in the next snapshot"
+    directories = {"empty-directory"}
+    for name in files:
+        directories.update(parent.as_posix() for parent in Path(name).parents if parent != Path("."))
+    # 即使所有子文件都映射到了 mapped/，未超限的父目录仍须在 world/ 中存在。
+    for name in sorted(directories):
+        if not needs_mapping(name):
+            (payload / "world" / name).mkdir(parents=True, exist_ok=True)
     for name, data in files.items():
-        target = payload_file(payload, name)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-    manifest = manifest_bytes(files)
+        payload_file(payload, name).write_bytes(data)
+    manifest = manifest_bytes(files, directories)
     (payload / "manifest.bin").write_bytes(manifest)
     return hashlib.sha256(manifest).hexdigest()
 
@@ -93,14 +120,16 @@ def verify_snapshot(payload, expected_hash):
     require(hashlib.sha256(manifest).hexdigest() == expected_hash, "Download manifest hash differs")
     stream = io.BytesIO(manifest)
     magic, count = struct.unpack(">II", stream.read(8))
-    require(magic == 0x57525332, "Unexpected manifest format")
-    expected = {payload / "manifest.bin", payload / "files"}
+    require(magic == 0x57525333, "Unexpected manifest format")
+    expected = {payload / "manifest.bin", payload / "world", payload / "mapped"}
     for _ in range(count):
         length, = struct.unpack(">H", stream.read(2))
         name = stream.read(length).decode()
         directory, size, digest_length = struct.unpack(">?QH", stream.read(11))
         digest = stream.read(digest_length).decode("ascii")
         if directory:
+            if not needs_mapping(name):
+                expected.add(payload / "world" / name)
             continue
         path = payload_file(payload, name)
         expected.update((path.parent, path))
@@ -109,9 +138,18 @@ def verify_snapshot(payload, expected_hash):
     require(set(payload.rglob("*")) == expected, "Unexpected download entries")
 
 
+def check_layout(payload, *, checkpoint):
+    # 独立核对固定样例的落盘位置，避免生成和验证共用的映射规则同时出错。
+    require((payload / "world" / LIMIT_NAME).is_file(), "255-byte name was not preserved")
+    expected = set() if checkpoint else {hashlib.sha256(name.encode()).hexdigest() for name in MAPPED_FILES}
+    require({entry.name for entry in (payload / "mapped").iterdir()} == expected, "Unexpected mapped-v1 keys")
+    if not checkpoint:
+        require((payload / "world" / Path(LONG_PATH).parent).is_dir(), "Missing unmapped parent of deep file")
+
+
 def transfer_request(command):
     # 申请或关闭传输时发送布局，提交和回执查询仍使用原始 manifestHash。
-    request = dict(command, layout="flat-v1")
+    request = dict(command, layout="mapped-v1")
     request.pop("manifestHash", None)
     return request
 
@@ -200,8 +238,7 @@ class Workload:
         path = self.root / "data/transfers/.sessions" / username_hash / command["worldId"] / str(command["epoch"])
         path = path / f"{kind}-{command['uploadId']}" / "payload"
         require(path.resolve().is_relative_to(self.root), "Transfer fixture escaped training directory")
-        if os.name == "nt":
-            path = Path("\\\\?\\" + str(path))
+        path = disk_path(path)
         require(path.is_dir(), "Transfer preparation did not create payload")
         return path
 
@@ -209,20 +246,28 @@ class Workload:
         command = dict(owner, baseVersion=base, uploadId=self.uid())
         ticket = self.transfer_ticket("download", command, user)
         require(ticket["manifestHash"] == expected_hash, "Download ticket references a different snapshot")
+        world = self.root / "data/worlds" / command["worldId"]
+        receipt = json.loads((world / "world.json").read_text(encoding="utf-8"))["commits"][-1]
+        snapshot = world / "snapshots" / receipt["uploadId"]
+        require(receipt["version"] == base and receipt["manifestHash"] == expected_hash, "Wrong download version")
+        keys = (self.root / "home/.ssh/authorized_keys").read_text(encoding="utf-8").splitlines()
+        grant = next(line for line in keys if line.endswith(" worldrelay-transfer:" + ticket["transferId"]))
+        require(" -ro " in grant and str(snapshot) in grant, "Download must be read-only on the committed snapshot")
         if ssh is None:
-            payload = self.staged_payload(command, user, "download")
+            payload = disk_path(snapshot)
         else:
             payload = destination
             ssh.transfer(ticket, payload, upload=False)
         verify_snapshot(payload, expected_hash)
+        check_layout(payload, checkpoint=False)
         self.action("close-download", transfer_request(command), user=user)
         self.action("close-download", transfer_request(command), user=user)
 
     def prepare_commit(self, owner, user, base, revision, *, checkpoint=False, corrupt=False, ssh=None, incomplete=False):
         command = dict(owner, baseVersion=base, uploadId=self.uid())
-        with tempfile.TemporaryDirectory(dir=self.root, prefix="client-") as temporary:
+        with tempfile.TemporaryDirectory(dir=disk_path(self.root), prefix="client-") as temporary:
             client_payload = Path(temporary)
-            command["manifestHash"] = write_snapshot(client_payload, owner["worldId"], revision)
+            command["manifestHash"] = write_snapshot(client_payload, owner["worldId"], revision, checkpoint=checkpoint)
             status = self.action("checkpoint-status" if checkpoint else "commit-status", command, user=user)
             require(status["version"] is None, "Uncommitted upload has a receipt")
             if not checkpoint:
@@ -243,7 +288,7 @@ class Workload:
             # 在服务端铺底的快照上覆盖更新，并同步本版本删除的夹具。
             obsolete = payload_file(payload, "deleted-next-version.txt")
             if obsolete.exists() and not payload_file(client_payload, "deleted-next-version.txt").exists():
-                remove_payload_file(obsolete)
+                obsolete.unlink()
             shutil.copytree(client_payload, payload, dirs_exist_ok=True)
         return ticket
 
@@ -276,7 +321,7 @@ class Workload:
         extra.parent.mkdir(exist_ok=True)
         extra.write_bytes(b"not-in-the-manifest")
         self.action("commit", command, user=user, expected=503, poll=True)
-        remove_payload_file(extra)
+        extra.unlink()
 
     def publish(self, command, user, *, checkpoint=False):
         action = "checkpoint-commit" if checkpoint else "commit"
@@ -290,6 +335,8 @@ class Workload:
         self.action(status, dict(command, manifestHash="0" * 64), user=user, expected=409)
         phase = "RUNNING" if checkpoint else "FREE"
         require(self.worlds()[command["worldId"]]["status"] == phase, f"Expected {phase} after publication")
+        snapshot = self.root / "data/worlds" / command["worldId"] / "snapshots" / command["uploadId"]
+        check_layout(disk_path(snapshot), checkpoint=checkpoint)
         return version
 
     def commit(self, owner, user, base, revision, *, checkpoint=False, corrupt=False, ssh=None):
@@ -489,8 +536,10 @@ class Workload:
         self.mark(self.mode + ": empty world, idempotent acquire and stopped upload")
 
         owner2, view, _ = self.acquire(world, "Guest")
-        require(view["hasSave"] and view["baseVersion"] == 2, "Next owner did not receive authoritative version")
+        require(view["hasSave"] and view["baseVersion"] == 2 and view["manifestHash"] == backup_hash,
+                "Next owner did not receive authoritative version and digest")
         self.download(owner2, "Guest", 2, backup_hash)
+        self.mark(self.mode + ": mapped-v1 checkpoint, 255/256-byte names, long directory and >3072-byte path")
         upload = transfer_request(dict(owner2, baseVersion=2, uploadId=self.uid()))
         self.action("upload", upload, user="Guest", expected=409)
         with self.tunnel_flow(owner2, "Guest", 2, steady=True):
@@ -593,7 +642,7 @@ class Workload:
         first = self.commit(owner, "Host", None, 1, ssh=ssh)
         next_owner, view, _ = self.acquire(world, "Guest")
         require(view["baseVersion"] == 1, "Handover did not load the first owner's save")
-        with tempfile.TemporaryDirectory(dir=self.root, prefix="client-") as temporary:
+        with tempfile.TemporaryDirectory(dir=disk_path(self.root), prefix="client-") as temporary:
             self.download(next_owner, "Guest", 1, first["manifestHash"], ssh=ssh, destination=Path(temporary))
         with self.host_tunnel(next_owner, "Guest", 1):
             pass
@@ -611,7 +660,7 @@ class Workload:
         self.action("commit", command, user="Guest", expected=503, poll=True, code="SNAPSHOT_TRANSFER_FAILED")
         backups = self.action("backups", {"worldId": world}, admin=True)
         require(backups["currentVersion"] == 1, "Incomplete snapshot replaced the authoritative save")
-        with tempfile.TemporaryDirectory(dir=self.root, prefix="client-") as temporary:
+        with tempfile.TemporaryDirectory(dir=disk_path(self.root), prefix="client-") as temporary:
             payload = Path(temporary)
             digest = write_snapshot(payload, world, 2)
             require(digest == command["manifestHash"], "Upload retry changed the original manifest")
@@ -619,7 +668,7 @@ class Workload:
         self.publish(command, "Guest")
         returned, view, _ = self.acquire(world)
         require(view["baseVersion"] == 2 and returned["epoch"] > command["epoch"], "Next tenure did not start from the recovered save")
-        with tempfile.TemporaryDirectory(dir=self.root, prefix="client-") as temporary:
+        with tempfile.TemporaryDirectory(dir=disk_path(self.root), prefix="client-") as temporary:
             destination = Path(temporary)
             if ssh is not None:
                 # 用旧客户端副本铺底，经 rsync 验证增量覆盖和删除均生效。
@@ -635,12 +684,15 @@ def main():
     parser.add_argument("--work-dir", required=True, type=Path)
     run_mode = parser.add_mutually_exclusive_group()
     run_mode.add_argument("--collect-profiles", action="store_true")
+    run_mode.add_argument("--check-training", action="store_true",
+                          help="Run the PGO scenarios on the server JAR without collecting native profiles")
     run_mode.add_argument("--real-rsync", action="store_true", help="Run the release handover through a local OpenSSH/rrsync fixture")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("Expected executable after --")
+    check_sample_paths()
     command[0] = str(Path(command[0]).resolve())
     root = args.work_dir.resolve()
     root.mkdir(parents=True, mode=0o700, exist_ok=False)
@@ -660,15 +712,16 @@ def main():
             public = struct.pack(">I", len(key)) + key + struct.pack(">I", 32) + hashlib.sha256(b"training-host").digest()
             (root / "data/host.pub").write_text("ssh-ed25519 " + base64.b64encode(public).decode() + "\n", encoding="ascii")
             properties["ssh.host-public-key-file"] = "data/host.pub"
-        run_workload(command, root, properties, args.collect_profiles, ssh)
+        run_workload(command, root, properties, args.collect_profiles, ssh,
+                     training=args.collect_profiles or args.check_training)
 
 
-def run_workload(command, root, properties, collect_profiles, ssh):
+def run_workload(command, root, properties, collect_profiles, ssh, *, training):
     workload = Workload(root)
     receipt = pending = certificate = interrupted = None
     for attempt, mode in enumerate(("wss", "tcp", "tcp"), 1):
         profile = root / "profiles" / f"{attempt}-{mode}.iprof" if collect_profiles else None
-        crash = attempt == 2 and not collect_profiles
+        crash = attempt == 2 and not training
         with smoke.running_server(command, root, mode, attempt, properties=properties, profile=profile, crash=crash) as ports:
             workload.api, workload.admin, workload.port = ports
             workload.mode = mode
@@ -690,7 +743,7 @@ def run_workload(command, root, properties, collect_profiles, ssh):
                     require(certificate == reloaded, "TCP TLS certificate changed after restart")
                 certificate = reloaded
             if attempt < 3:
-                receipt, pending = workload.scenario(verify=not collect_profiles)
+                receipt, pending = workload.scenario(verify=not training)
             else:
                 if interrupted is not None:
                     workload.finish_interrupted_handover(interrupted, ssh)

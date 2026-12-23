@@ -42,22 +42,23 @@ final class SharedWorldSync {
         String id = session.sessionId();
         JsonObject ticket = request(settings, user, session, "download", id, null);
         String expected = ClientJson.requiredString(ticket, "manifestHash");
-        boolean verified = false;
+        SnapshotManifest manifest;
         progress.phase(VERIFYING);
         try {
-            SnapshotPayload.verify(payload, expected);
-            verified = true;
-        } catch (IOException ignored) { /* 未下载完成的缓存必须经过 rsync 修复并重新校验。 */ }
-        if (!verified) run(game, settings, payload, ticket, false, expected, progress);
-        progress.phase(VERIFYING);
+            manifest = SnapshotPayload.verifyLocal(payload, expected);
+        } catch (IOException incomplete) {
+            run(game, settings, payload, ticket, false, expected, progress);
+            manifest = SnapshotPayload.verifyLocal(payload, expected);
+        }
         Path target = store.saves(session.epoch()).resolve(session.folder());
         if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
             // 只有从未允许 Minecraft 打开的 DOWNLOADING 阶段才允许复用这个已校验的目标。
-            SnapshotFiles.verify(target, SnapshotPayload.verify(payload, expected));
+            SnapshotFiles.verify(target, manifest);
         } else {
             Path temporary = Files.createTempDirectory(store.saves(session.epoch()), ".download-");
             Path copy = temporary.resolve("world");
-            SnapshotPayload.restore(payload, expected, copy);
+            SnapshotFiles.copyIsolated(payload.resolve("world"), copy, false);
+            SnapshotFiles.verify(copy, manifest);
             Files.move(copy, target, StandardCopyOption.ATOMIC_MOVE);
             Files.delete(temporary);
         }
@@ -79,10 +80,10 @@ final class SharedWorldSync {
         String hash;
         if (Files.exists(manifestFile, LinkOption.NOFOLLOW_LINKS)) {
             hash = SnapshotFiles.hashFile(manifestFile);
-            SnapshotPayload.verify(payload, hash);
+            SnapshotPayload.verifyLocal(payload, hash);
         } else {
             Path temporary = Files.createTempDirectory(payload.getParent(), ".upload-");
-            hash = SnapshotPayload.pack(store.saves(session.epoch()).resolve(session.folder()), temporary);
+            hash = SnapshotPayload.packLocal(store.saves(session.epoch()).resolve(session.folder()), temporary);
             Files.delete(payload); // 仅移除 transfer() 刚创建的空目录。
             Files.move(temporary, payload, StandardCopyOption.ATOMIC_MOVE);
             SnapshotFiles.forceDirectory(payload.getParent());
@@ -167,13 +168,14 @@ final class SharedWorldSync {
             // 手动导入可替换旧的未完成下载；同一次导入只铺底一次，重试保留已经下载的新数据。
             if (existing && Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)
                 && Files.size(marker) <= 256 && Files.readString(marker).equals(importedStamp)) return;
-            SnapshotPayload.verify(cache.payload(), cache.hash());
+            SnapshotPayload.verifyLocal(cache.payload(), cache.hash());
         } catch (IOException ignored) {
             return;
         } // 失效缓存不影响权威存档，下次从服务器完整拉取。
         Path temporary = Files.createTempDirectory(payload.getParent(), ".cache-seed-");
         Path ready = temporary.resolve("ready");
-        SnapshotPayload.copyVerified(cache.payload(), cache.hash(), ready);
+        SnapshotFiles.copyIsolated(cache.payload(), ready, false);
+        SnapshotPayload.verifyLocal(ready, cache.hash());
         TransferWorkspace.installDownload(ready, payload);
         if (cache.imported()) LocalWorldSessionStore.atomicWrite(marker, importedStamp);
         LocalWorldCleanup.deleteTree(temporary);
@@ -215,11 +217,9 @@ final class SharedWorldSync {
         try (var work = TransferWorkspace.open(game, settings)) {
             var tools = RsyncTools.prepare(work.root, settings.rsyncMode(), settings.rsyncPath(), settings.sshPath());
             if (upload) {
-                SnapshotPayload.copyVerified(payload, hash, work.payload);
-            } else if (SnapshotPayload.hasFiles(payload)) {
-                SnapshotFiles.copyIsolated(payload, work.payload, false);
+                SnapshotPayload.prepareUpload(payload, hash, work.payload);
             } else {
-                Files.createDirectory(work.payload);
+                SnapshotPayload.seedDownload(payload, work.payload);
             }
             progress.phase(TRANSFERRING);
             RsyncTransfer.Result result;
@@ -238,7 +238,7 @@ final class SharedWorldSync {
             }
             if (!upload) {
                 progress.phase(VERIFYING);
-                SnapshotPayload.verify(work.payload, hash);
+                SnapshotPayload.finishDownload(work.payload, hash);
                 TransferWorkspace.installDownload(work.payload, payload);
             }
             WorldRelay.LOGGER.info("World save transfer completed: literalBytes={}, matchedBytes={}", result.literalBytes(), result.matchedBytes());
@@ -253,7 +253,7 @@ final class SharedWorldSync {
         WorldOwnershipClient.addBase(body, session.baseVersion());
         body.addProperty("uploadId", id);
         if (hash != null) body.addProperty("manifestHash", hash);
-        else body.addProperty("layout", "flat-v1");
+        else body.addProperty("layout", SnapshotPayload.LAYOUT);
         long deadline = System.nanoTime() + TimeUnit.HOURS.toNanos(2);
         while (true) {
             try {

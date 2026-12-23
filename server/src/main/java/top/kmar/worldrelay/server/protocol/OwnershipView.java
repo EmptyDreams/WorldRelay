@@ -6,7 +6,8 @@ import top.kmar.worldrelay.server.world.WorldPhase;
 /** 仅用于已验证持有关系的操作响应；不能写入公共世界列表。 */
 public record OwnershipView(String worldId, long epoch, String sessionId, WorldPhase phase, String status,
                             Long baseVersion, Long committedVersion, HostEndpoint endpoint,
-                            int heartbeatIntervalSeconds, int heartbeatTimeoutSeconds, boolean allowOfflinePlayers) {
+                            int heartbeatIntervalSeconds, int heartbeatTimeoutSeconds, boolean allowOfflinePlayers,
+                            String manifestHash) {
 
     public void writeJson(JsonWriter writer) {
         writeJson(writer, 0);
@@ -22,6 +23,7 @@ public record OwnershipView(String worldId, long epoch, String sessionId, WorldP
         writer.name("committedVersion");
         if (committedVersion == null) writer.nullValue();
         else writer.value(committedVersion);
+        if (manifestHash != null) writer.name("manifestHash").value(manifestHash);
         writer.name("endpoint");
         if (endpoint == null) writer.nullValue();
         else endpoint.writeJson(writer);

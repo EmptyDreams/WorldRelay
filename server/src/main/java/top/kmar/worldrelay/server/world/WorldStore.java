@@ -18,6 +18,7 @@ import java.time.Clock;
 import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -83,6 +84,7 @@ public final class WorldStore implements AutoCloseable {
     private final long heartbeatTimeoutNanos;
     private final Clock clock;
     private final Map<String, Entry> worlds = new TreeMap<>();
+    private final Set<Download> downloads = ConcurrentHashMap.newKeySet();
     private final Set<String> names = new HashSet<>();
     private boolean closed;
 
@@ -672,6 +674,35 @@ public final class WorldStore implements AutoCloseable {
 
     }
 
+    /** 只有本存储能创建下载授权，路径固定为当前世界的已提交版本。每把密钥独立保护一份引用。 */
+    public final class Download {
+        private final String username;
+        private final String worldId;
+        private final Path directory;
+
+        private Download(String username, String worldId, Path directory) {
+            this.username = username;
+            this.worldId = worldId;
+            this.directory = directory;
+        }
+
+        public String username() { return username; }
+        public String worldId() { return worldId; }
+        public Path directory() { return directory; }
+
+        // 撤销密钥时持有 UserStore 锁，不能再反向获取 WorldStore 锁。
+        public void release() { downloads.remove(this); }
+    }
+
+    synchronized Download pinDownload(String worldId, Identity owner, Long base, SnapshotSource verified)
+        throws IOException, WorldAccessException {
+        var current = prepareTransfer(worldId, owner, base, false);
+        if (current == null || !current.equals(verified)) throw conflict("SNAPSHOT_UNAVAILABLE", "Download snapshot changed");
+        var download = new Download(owner.username(), worldId, current.directory());
+        downloads.add(download);
+        return download;
+    }
+
     /** 只在很短的同步边界中检查任期；复制、摘要计算不持有全局所有权锁。 */
     public synchronized SnapshotSource prepareTransfer(String worldId, Identity identity, Long baseVersion, boolean upload)
         throws IOException, WorldAccessException {
@@ -901,6 +932,9 @@ public final class WorldStore implements AutoCloseable {
         if (entry == null || entry.unavailable) return null;
         var commits = entry.metadata.commits();
         if (commits.isEmpty() || commits.getLast().uploadId().equals(uploadId) || uploadId.equals(entry.restoreSource)) return null;
+        Path snapshots = root.resolve(worldId).resolve("snapshots");
+        Path snapshot = snapshots.resolve(uploadId);
+        if (downloads.stream().anyMatch(download -> download.directory.equals(snapshot))) return null;
         if (commits.stream().noneMatch(commit -> commit.uploadId().equals(uploadId))) {
             Path index = snapshotIndex(worldId, uploadId);
             if (Files.notExists(index, LinkOption.NOFOLLOW_LINKS)) return null;
@@ -908,9 +942,8 @@ public final class WorldStore implements AutoCloseable {
             var reference = SnapshotReference.read(index);
             if (!reference.uploadId().equals(uploadId) || reference.version() >= entry.metadata.state().committedVersion()) return null;
         }
-        Path snapshots = root.resolve(worldId).resolve("snapshots");
         requireLocalPath(snapshots, true);
-        Path trash = retire(snapshots.resolve(uploadId));
+        Path trash = retire(snapshot);
         forgetMissingSnapshotIndex(worldId, uploadId);
         return trash;
     }
@@ -1064,9 +1097,11 @@ public final class WorldStore implements AutoCloseable {
     private OwnershipView view(Entry entry) {
         var state = entry.metadata.state();
         String status = status(entry);
+        var commits = entry.metadata.commits();
         return new OwnershipView(entry.metadata.worldId(), state.epoch(), state.owner().sessionId(), state.phase(), status,
             state.baseVersion(), state.committedVersion(), status.equals("RUNNING") ? state.endpoint() : null,
-            heartbeatIntervalSeconds, heartbeatTimeoutSeconds, entry.metadata.allowOfflinePlayers());
+            heartbeatIntervalSeconds, heartbeatTimeoutSeconds, entry.metadata.allowOfflinePlayers(),
+            commits.isEmpty() ? null : commits.getLast().manifestHash());
     }
 
     private void persist(Entry entry, WorldMetadata.State state) throws IOException {

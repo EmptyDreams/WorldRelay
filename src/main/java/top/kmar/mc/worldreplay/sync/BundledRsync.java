@@ -16,7 +16,10 @@ public final class BundledRsync {
 
     private static final String RESOURCE_ROOT = "/worldrelay/tools/windows-x64/";
     private static final List<String> FILES = List.of(
-        "rsync.exe", "ssh.exe", "COPYING.txt", "NOTICE-ssh.txt", "RELEASE-NOTES.txt");
+        "cygcrypto-3.dll", "cyggcc_s-seh-1.dll", "cygiconv-2.dll", "cygidn2-0.dll",
+        "cygintl-8.dll", "cyglz4-1.dll", "cygpopt-0.dll", "cygwin1.dll", "cygxxhash-0.dll",
+        "cygz.dll", "cygzstd-1.dll", "rsync.exe", "ssh.exe",
+        "COPYING.txt", "NOTICE-ssh.txt", "NOTICE-runtime.txt", "RELEASE-NOTES.txt");
 
     private BundledRsync() {
     }

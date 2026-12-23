@@ -168,7 +168,7 @@ class LocalWorldReplacementTest {
             assertEquals(7L, upload.baseVersion());
             assertNotEquals(fixture.previous.uploadId(), upload.uploadId());
             var payload = fixture.store.transfer(12, "upload");
-            SnapshotPayload.verify(payload, upload.manifestHash());
+            SnapshotPayload.verifyLocal(payload, upload.manifestHash());
             assertEquals("continued-progress", Files.readString(SnapshotPayload.file(payload, "level.dat")));
         }
     }

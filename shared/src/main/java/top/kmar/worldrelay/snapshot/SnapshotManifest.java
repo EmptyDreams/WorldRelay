@@ -16,7 +16,7 @@ public record SnapshotManifest(List<Entry> entries) {
     public static final int MAX_ENTRIES = 200_000;
     public static final long MAX_BYTES = 100L * 1024 * 1024 * 1024;
     public static final int MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
-    private static final int MAGIC = 0x57525332;
+    private static final int MAGIC = 0x57525333;
 
     public record Entry(String path, boolean directory, long size, String sha256) {
 

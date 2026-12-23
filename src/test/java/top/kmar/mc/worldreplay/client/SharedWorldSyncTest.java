@@ -70,7 +70,7 @@ class SharedWorldSyncTest {
         Files.writeString(world.resolve("level.dat"), "later-work-copy");
         assertEquals(uploading, SharedWorldSync.prepareUpload(uploading, store));
         var manifest = SnapshotManifest.read(store.transfer(2, "upload").resolve("manifest.bin"), uploading.manifestHash());
-        assertEquals(manifest, SnapshotPayload.verify(store.transfer(2, "upload"), uploading.manifestHash()));
+        assertEquals(manifest, SnapshotPayload.verifyLocal(store.transfer(2, "upload"), uploading.manifestHash()));
         assertEquals("first-save", Files.readString(SnapshotPayload.file(store.transfer(2, "upload"), "level.dat")));
         assertEquals("mod-owned-data", Files.readString(SnapshotPayload.file(store.transfer(2, "upload"), "mod-data/session.lock")));
         assertEquals("later-work-copy", Files.readString(world.resolve("level.dat")));
@@ -122,7 +122,7 @@ class SharedWorldSyncTest {
         Files.setLastModifiedTime(level, FileTime.from(Instant.EPOCH.plusSeconds(60)));
         assertNotEquals(initial, SharedWorldCheckpoint.fileState(world));
         assertFalse(Files.exists(SnapshotPayload.file(payload, "session.lock")));
-        SnapshotPayload.verify(payload, hash);
+        SnapshotPayload.verifyLocal(payload, hash);
         assertEquals("a", Files.readString(SnapshotPayload.file(payload, "level.dat")));
     }
 

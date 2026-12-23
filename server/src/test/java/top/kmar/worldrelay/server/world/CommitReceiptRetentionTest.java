@@ -110,6 +110,7 @@ class CommitReceiptRetentionTest {
     private static void payload(Path path, Seed seed) throws IOException {
         Path level = SnapshotPayload.file(path, "level.dat");
         Files.createDirectories(level.getParent());
+        Files.createDirectory(path.resolve("mapped"));
         Files.writeString(level, "world-data");
         Files.write(path.resolve("manifest.bin"), seed.manifest());
     }

@@ -3,6 +3,7 @@ package top.kmar.worldrelay.server.auth;
 import top.kmar.worldrelay.server.json.JsonReader;
 import top.kmar.worldrelay.server.json.JsonToken;
 import top.kmar.worldrelay.server.json.JsonWriter;
+import top.kmar.worldrelay.server.world.WorldStore;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
@@ -42,6 +43,7 @@ public final class UserStore implements AutoCloseable {
     private final Map<String, Instant> transferKeyExpiry = new HashMap<>();
     private final Map<String, String> transferKeyUsers = new HashMap<>();
     private final Map<String, String> transferKeyWorlds = new HashMap<>();
+    private final Map<String, WorldStore.Download> downloads = new HashMap<>();
     private ScheduledExecutorService keyExpiryWorker;
     private boolean closed;
 
@@ -195,18 +197,37 @@ public final class UserStore implements AutoCloseable {
         return account(username);
     }
 
-    /** HTTP 已验证持有者后签发目录专用的短期密钥，不授予权威目录访问权。 */
+    /** 按路径申请的传输权限始终限制在 .sessions 内。 */
     public synchronized String issueTransferKey(String username, String transferId, Path directory, boolean readOnly) throws IOException {
         return issueTransferKey(username, transferId, directory, readOnly, null);
     }
 
     public synchronized String issueTransferKey(String username, String transferId, Path directory, boolean readOnly, String worldId) throws IOException {
+        Path sessions = ssh.transferDirectory().toAbsolutePath().normalize().resolve(".sessions");
+        if (!directory.toAbsolutePath().normalize().startsWith(sessions)) throw new IOException("Invalid SSH transfer root");
+        return issueKey(username, transferId, directory, readOnly, worldId);
+    }
+
+    /** 只接受 WorldStore 核准的单个快照，不能通过请求指定路径或写权限。 */
+    public synchronized String issueDownloadKey(String transferId, WorldStore.Download download) throws IOException {
+        try {
+            // close-download 会先取消正在准备的任务，再在同一把锁下撤销公钥。
+            if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("Download cancelled");
+            String key = issueKey(download.username(), transferId, download.directory(), true, download.worldId());
+            downloads.put(transferId, download);
+            return key;
+        } catch (IOException | RuntimeException | Error failure) {
+            download.release();
+            throw failure;
+        }
+    }
+
+    private String issueKey(String username, String transferId, Path directory, boolean readOnly, String worldId) throws IOException {
         ensureOpen();
         if (!isEnabled(username)) throw new IOException("Transfer user is unavailable");
         if (!java.util.UUID.fromString(transferId).toString().equals(transferId)) throw new IllegalArgumentException("Invalid transfer ID");
-        Path sessions = ssh.transferDirectory().toAbsolutePath().normalize().resolve(".sessions");
         Path canonical = directory.toRealPath();
-        if (!canonical.startsWith(sessions) || !canonical.equals(directory.toAbsolutePath().normalize())) {
+        if (!canonical.equals(directory.toAbsolutePath().normalize())) {
             throw new IOException("Invalid SSH transfer root");
         }
         String comment = "worldrelay-transfer:" + transferId; // ':' 不能出现在注册用户名中。
@@ -234,6 +255,7 @@ public final class UserStore implements AutoCloseable {
             + command.replace("\"", "\\\"") + "\" " + pair.publicKey() + "\n";
         if (line.getBytes(StandardCharsets.UTF_8).length > 8192) throw new IOException("SSH transfer authorization is too long");
         files.replaceKeys(before, (retained + (retained.isEmpty() || retained.endsWith("\n") ? "" : "\n") + line).getBytes(StandardCharsets.UTF_8));
+        forgetTransfer(transferId);
         transferKeyExpiry.put(transferId, expires);
         transferKeyUsers.put(transferId, username);
         if (worldId != null) transferKeyWorlds.put(transferId, worldId);
@@ -272,6 +294,8 @@ public final class UserStore implements AutoCloseable {
         transferKeyExpiry.remove(id);
         transferKeyUsers.remove(id);
         transferKeyWorlds.remove(id);
+        var download = downloads.remove(id);
+        if (download != null) download.release();
     }
 
     public synchronized void revokeWorldTransfers(String worldId) throws IOException {
@@ -290,8 +314,7 @@ public final class UserStore implements AutoCloseable {
 
     private void clearTransferKeys() throws IOException {
         byte[] before = RegistrationFiles.read(files.keys);
-        if (before == null) return;
-        String original = RegistrationFiles.utf8(before);
+        String original = before == null ? "" : RegistrationFiles.utf8(before);
         StringBuilder retained = new StringBuilder();
         for (String line : original.split("(?<=\\n)", -1)) {
             if (!line.stripTrailing().matches(".* worldrelay-transfer:[0-9a-f-]{36}")) retained.append(line);
@@ -300,6 +323,8 @@ public final class UserStore implements AutoCloseable {
         transferKeyExpiry.clear();
         transferKeyUsers.clear();
         transferKeyWorlds.clear();
+        downloads.values().forEach(WorldStore.Download::release);
+        downloads.clear();
     }
 
     private void hardenRegisteredKeys() throws IOException {

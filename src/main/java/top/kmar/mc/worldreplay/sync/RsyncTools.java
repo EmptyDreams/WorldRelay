@@ -36,7 +36,7 @@ public final class RsyncTools {
         Process start(Path ssh) throws IOException;
     }
 
-    /** 内置 SSH 依赖 Windows 的 libcrypto.dll，文件校验通过也可能因缺少入口点而无法启动。 */
+    /** 探测随包 OpenSSH 是否能加载本地运行库，启动失败再检查系统 OpenSSH。 */
     static BundledRsync.Executables selectSsh(BundledRsync.Executables bundled, String systemRoot, SshStarter starter)
         throws IOException {
         try {

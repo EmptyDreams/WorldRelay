@@ -8,6 +8,7 @@ import top.kmar.worldrelay.snapshot.SnapshotManifest;
 import top.kmar.worldrelay.sync.RsyncCommand;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -16,7 +17,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** SSH 只接触独立传输副本。封存通过复制到私有 inode 完成，不依赖改名或撤销公钥终止旧进程。 */
+/** 下载只读访问指定快照。上传仅写入独立暂存区，发布前再复制到 SSH 无权访问的私有目录。 */
 public final class WorldTransfers {
 
     private final WorldStore worlds;
@@ -57,7 +58,7 @@ public final class WorldTransfers {
         return begin(worldId, owner, base, uploadId, upload, false);
     }
 
-    @SuppressWarnings({"try", "unused"}) // 持有保护句柄，防止清理任务在复制期间删除临时目录。
+    @SuppressWarnings({"try", "unused"}) // 在校验或复制期间保护世界，下载签发后由密钥持有快照引用。
     public Ticket begin(String worldId, WorldStore.Identity owner, Long base, String uploadId, boolean upload, boolean checkpoint)
         throws IOException, WorldAccessException {
         WorldStore.validateId(uploadId);
@@ -66,7 +67,17 @@ public final class WorldTransfers {
                 WorldStore.SnapshotSource source = worlds.prepareTransfer(worldId, owner, base, upload, checkpoint);
                 if (!upload && source == null) throw new WorldAccessException(409, "NO_SNAPSHOT", "World has no committed snapshot");
                 String hostKey = readHostKey(); // 配置错误时不签发不可用凭据。
-                Path directory = transferDirectory(worldId, owner, uploadId, upload, checkpoint);
+                String keyId = keyId(worldId, owner, uploadId, upload, checkpoint);
+                if (!upload) {
+                    // 直接授权前仍检查清单、链接和精确文件集合，不向客户端暴露多余文件。
+                    SnapshotPayload.verify(source.directory(), source.manifestHash());
+                    checkInterrupted();
+                    var download = worlds.pinDownload(worldId, owner, base, source);
+                    String key = users.issueDownloadKey(keyId, download);
+                    return new Ticket(keyId, key, RsyncCommand.create(ssh.publicHost(), ssh.publicPort(), ssh.transferUser(), false),
+                        hostKey, source.manifestHash());
+                }
+                Path directory = uploadDirectory(worldId, owner, uploadId, checkpoint);
                 Path payload = directory.resolve("payload");
                 if (Files.notExists(payload, LinkOption.NOFOLLOW_LINKS)) {
                     if (retention != null) retention.ensureSpace(directory, source == null ? 0 : copySize(source.directory()));
@@ -75,7 +86,7 @@ public final class WorldTransfers {
                     Path content = seed.resolve("payload");
                     if (source == null) {
                         Files.createDirectory(content);
-                        Files.createDirectory(content.resolve("files"));
+                        Files.createDirectory(content.resolve("world"));
                     } else {
                         SnapshotPayload.copyVerified(source.directory(), source.manifestHash(), content);
                     }
@@ -84,13 +95,12 @@ public final class WorldTransfers {
                     SnapshotFiles.forceDirectory(directory);
                 }
                 SnapshotFiles.requireDirectory(payload);
-                if (!SnapshotPayload.hasFiles(payload)) throw new IOException("Expected flat-v1 transfer data");
+                if (!SnapshotPayload.hasFiles(payload)) throw new IOException("Expected a world directory in transfer data");
                 // 大型复制期间任期可能改变，签发密钥前再次检查。
-                worlds.prepareTransfer(worldId, owner, base, upload, checkpoint);
-                if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("Transfer preparation interrupted");
-                String keyId = keyId(worldId, owner, uploadId, upload, checkpoint);
-                return new Ticket(keyId, users.issueTransferKey(owner.username(), keyId, payload, !upload, worldId),
-                    RsyncCommand.create(ssh.publicHost(), ssh.publicPort(), ssh.transferUser(), upload), hostKey,
+                worlds.prepareTransfer(worldId, owner, base, true, checkpoint);
+                checkInterrupted();
+                return new Ticket(keyId, users.issueTransferKey(owner.username(), keyId, payload, false, worldId),
+                    RsyncCommand.create(ssh.publicHost(), ssh.publicPort(), ssh.transferUser(), true), hostKey,
                     source == null ? null : source.manifestHash());
             }
         }
@@ -110,7 +120,7 @@ public final class WorldTransfers {
                 Long published = worlds.committedResult(worldId, owner, uploadId, hash, base, checkpoint);
                 if (published != null) return published;
                 worlds.prepareTransfer(worldId, owner, base, true, checkpoint);
-                Path directory = transferDirectory(worldId, owner, uploadId, true, checkpoint);
+                Path directory = uploadDirectory(worldId, owner, uploadId, checkpoint);
                 if (retention != null) retention.ensureSpace(worlds.directory(), copySize(directory.resolve("payload")));
                 Path candidate = worlds.candidateDirectory(worldId, owner).resolve("payload");
                 // 旧连接仍可能写入暂存区，私有副本不包含任何共享 inode，也不允许跟随链接。
@@ -155,13 +165,17 @@ public final class WorldTransfers {
         users.revokeTransferKey(keyId(worldId, owner, uploadId, false, false));
     }
 
-    private Path transferDirectory(String worldId, WorldStore.Identity owner, String id, boolean upload, boolean checkpoint) throws IOException {
+    private static void checkInterrupted() throws InterruptedIOException {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Transfer preparation interrupted");
+    }
+
+    private Path uploadDirectory(String worldId, WorldStore.Identity owner, String id, boolean checkpoint) throws IOException {
         WorldStore.validateId(worldId);
         WorldStore.validateId(id);
         Path root = ssh.transferDirectory().toAbsolutePath().normalize();
         Files.createDirectories(root);
         SnapshotFiles.requireDirectory(root);
-        String prefix = checkpoint ? "upload-checkpoint-" : upload ? "upload-" : "download-";
+        String prefix = checkpoint ? "upload-checkpoint-" : "upload-";
         Path path = root.resolve(".sessions")
             .resolve(SnapshotManifest.hash(owner.username().getBytes(StandardCharsets.UTF_8)))
             .resolve(worldId).resolve(Long.toString(owner.epoch())).resolve(prefix + id);

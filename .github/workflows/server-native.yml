@@ -47,6 +47,11 @@ jobs:
       - name: Build and test server JAR
         run: bash ./gradlew :server:build --no-daemon --console=plain
 
+      - name: Check the PGO workload against the server JAR
+        run: |
+          python3 -B .github/scripts/train-server.py --check-training \
+            --work-dir server/build/native/preflight -- "$JAVA_HOME/bin/java" -jar "$PWD/server/build/libs/server-0.1.0-SNAPSHOT.jar"
+
       - name: Package server JAR
         if: matrix.arch == 'x64'
         run: |
@@ -216,6 +221,8 @@ jobs:
           name: server-native-diagnostics-linux-${{ matrix.arch }}
           path: |
             server/build/reports/tests/test/
+            server/build/native/preflight/*.log
+            server/build/native/preflight/summary.json
             server/build/native/pgo/*.log
             server/build/native/pgo/profiles/*.iprof
             server/build/native/pgo/summary.json

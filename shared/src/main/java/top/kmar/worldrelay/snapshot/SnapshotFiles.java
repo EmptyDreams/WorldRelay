@@ -89,23 +89,23 @@ public final class SnapshotFiles {
     }
 
     static void copyIsolated(Path source, Path target, boolean requireSecureTraversal, boolean skipSessionLock,
-                             SnapshotPayload.Writer flat) throws IOException {
+                             SnapshotPayload.Writer writer) throws IOException {
         requireDirectory(source);
         Files.createDirectory(target);
         long[] quota = {0, 0};
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(source)) {
             if (stream instanceof SecureDirectoryStream<Path> secure) {
-                secureCopy(secure, target, quota, skipSessionLock, flat);
+                secureCopy(secure, target, quota, skipSessionLock, writer);
             } else {
                 if (requireSecureTraversal) throw new IOException("Secure directory traversal is unavailable");
-                ordinaryCopy(source, target, quota, skipSessionLock, flat);
+                ordinaryCopy(source, target, quota, skipSessionLock, writer);
             }
         }
         forceDirectory(target);
     }
 
     private static void secureCopy(SecureDirectoryStream<Path> source, Path target, long[] quota, boolean skipSessionLock,
-                                     SnapshotPayload.Writer flat) throws IOException {
+                                     SnapshotPayload.Writer writer) throws IOException {
         for (Path item : source) {
             Path name = item.getFileName();
             if (skipSessionLock && name.toString().equals("session.lock")) continue;
@@ -114,24 +114,24 @@ public final class SnapshotFiles {
             count(attributes, quota);
             Path destination = target.resolve(name.toString());
             if (attributes.isDirectory()) {
-                if (flat == null) Files.createDirectory(destination);
-                else flat.directory(destination);
+                boolean create = writer == null || writer.directory(destination);
+                if (create) Files.createDirectory(destination);
                 try (SecureDirectoryStream<Path> child = source.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS)) {
-                    secureCopy(child, destination, quota, false, flat);
+                    secureCopy(child, destination, quota, false, writer);
                 }
-                if (flat == null) forceDirectory(destination);
+                if (create) forceDirectory(destination);
             } else {
                 if (!attributes.isRegularFile()) throw new IOException("Nonregular transfer file");
                 try (SeekableByteChannel input = source.newByteChannel(name, Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
-                    if (flat == null) copyFile(input, destination, attributes.size(), null);
-                    else flat.file(destination, input, attributes.size());
+                    if (writer == null) copyFile(input, destination, attributes.size(), null);
+                    else writer.file(destination, input, attributes.size());
                 }
             }
         }
     }
 
     private static void ordinaryCopy(Path source, Path target, long[] quota, boolean skipSessionLock,
-                                     SnapshotPayload.Writer flat) throws IOException {
+                                     SnapshotPayload.Writer writer) throws IOException {
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(source)) {
             for (Path item : stream) {
                 if (skipSessionLock && item.getFileName().toString().equals("session.lock")) continue;
@@ -140,15 +140,15 @@ public final class SnapshotFiles {
                 count(attributes, quota);
                 Path destination = target.resolve(item.getFileName().toString());
                 if (attributes.isDirectory()) {
-                    if (flat == null) Files.createDirectory(destination);
-                    else flat.directory(destination);
-                    ordinaryCopy(item, destination, quota, false, flat);
-                    if (flat == null) forceDirectory(destination);
+                    boolean create = writer == null || writer.directory(destination);
+                    if (create) Files.createDirectory(destination);
+                    ordinaryCopy(item, destination, quota, false, writer);
+                    if (create) forceDirectory(destination);
                 } else {
                     if (!attributes.isRegularFile()) throw new IOException("Nonregular transfer file");
                     try (var input = Files.newByteChannel(item, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
-                        if (flat == null) copyFile(input, destination, attributes.size(), null);
-                        else flat.file(destination, input, attributes.size());
+                        if (writer == null) copyFile(input, destination, attributes.size(), null);
+                        else writer.file(destination, input, attributes.size());
                     }
                 }
             }

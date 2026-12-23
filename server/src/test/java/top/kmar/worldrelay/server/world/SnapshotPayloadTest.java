@@ -22,7 +22,7 @@ class SnapshotPayloadTest {
         Files.writeString(source.resolve("session.lock"), "not shared");
         Files.createDirectories(source.resolve("mod/empty"));
         Files.writeString(source.resolve("mod/session.lock"), "shared");
-        String name = "deep/".repeat(50) + "存档测试存档测试.nbt";
+        String name = ("deep".repeat(31) + "/").repeat(25) + "存档测试存档测试.nbt";
         Files.createDirectories(source.resolve(name).getParent());
         Files.writeString(source.resolve(name), "one");
         Path a = Files.createDirectory(root.resolve("a")), b = Files.createDirectory(root.resolve("b"));
@@ -32,9 +32,15 @@ class SnapshotPayloadTest {
         assertNotEquals(first, second);
         Path key = a.relativize(SnapshotPayload.file(a, name));
         assertEquals(key, b.relativize(SnapshotPayload.file(b, name)));
-        assertTrue(key.toString().replace('\\', '/').matches("files/[0-9a-f]{2}/[0-9a-f]{62}"));
+        assertTrue(key.toString().replace('\\', '/').matches("mapped/[0-9a-f]{64}"));
+        assertTrue(Files.isDirectory(a.resolve("world/mod/empty")));
+        assertTrue(Files.isRegularFile(a.resolve("world/level.dat")));
+        assertEquals("shared", Files.readString(a.resolve("world/mod/session.lock")));
         assertEquals("one", Files.readString(a.resolve(key)));
         assertEquals("two", Files.readString(b.resolve(key)));
+        Path wrong = Files.move(b.resolve(key), b.resolve("mapped/" + "0".repeat(64)));
+        assertThrows(IOException.class, () -> SnapshotPayload.verify(b, second));
+        Files.move(wrong, b.resolve(key));
         Path restored = root.resolve("restored");
         WorldBackups.exportSnapshot(a, first, restored);
         assertEquals("one", Files.readString(restored.resolve(name)));
@@ -46,6 +52,22 @@ class SnapshotPayloadTest {
         assertThrows(IOException.class, () -> WorldBackups.exportSnapshot(b, first, root.resolve("invalid")));
         assertFalse(Files.exists(root.resolve("invalid")));
         assertEquals("one", Files.readString(restored.resolve(name)));
+    }
+
+    @Test
+    void originalNamesAndOverflowKeysAreDisjointAndStableAcrossPlatforms() {
+        String atLimit = "存".repeat(85);
+        String over = atLimit + "a";
+        assertEquals(root.resolve("world/mod/" + atLimit), SnapshotPayload.file(root, "mod/" + atLimit));
+        assertEquals(root.resolve("world/" + "a".repeat(255)), SnapshotPayload.file(root, "a".repeat(255)));
+        String name = over + "/level.dat";
+        String key = SnapshotManifest.hash(name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals(root.resolve("mapped/" + key), SnapshotPayload.file(root, name));
+        assertEquals(root.resolve("world/mapped/" + key), SnapshotPayload.file(root, "mapped/" + key));
+        assertTrue(SnapshotPayload.file(root, over).startsWith(root.resolve("mapped")));
+        String deep = ("d".repeat(191) + "/").repeat(15) + "x".repeat(192);
+        assertEquals(root.resolve("world/" + deep), SnapshotPayload.file(root, deep));
+        assertTrue(SnapshotPayload.file(root, deep + "x").startsWith(root.resolve("mapped")));
     }
 
     @Test
@@ -67,9 +89,18 @@ class SnapshotPayloadTest {
         Path extra = Files.writeString(file.resolveSibling("extra"), "extra");
         assertThrows(IOException.class, () -> SnapshotPayload.verify(payload, hash));
         Files.delete(extra);
-        Files.createDirectory(payload.resolve("world"));
+        Files.createDirectory(payload.resolve("files"));
         assertThrows(IOException.class, () -> SnapshotPayload.verify(payload, hash));
-        Files.delete(payload.resolve("world"));
+        Files.delete(payload.resolve("files"));
+        Path empty = Files.createDirectory(payload.resolve("world/undeclared"));
+        assertThrows(IOException.class, () -> SnapshotPayload.verify(payload, hash));
+        Files.delete(empty);
+        Path lock = Files.writeString(payload.resolve("world/session.lock"), "extra");
+        assertThrows(IOException.class, () -> SnapshotPayload.verify(payload, hash));
+        Files.delete(lock);
+        Path mapped = Files.writeString(payload.resolve("mapped/" + "a".repeat(64)), "extra");
+        assertThrows(IOException.class, () -> SnapshotPayload.verify(payload, hash));
+        Files.delete(mapped);
         Files.writeString(file, "other");
         assertThrows(IOException.class, () -> SnapshotPayload.restore(payload, hash, root.resolve("bad")));
         assertFalse(Files.exists(root.resolve("bad")));
@@ -78,7 +109,7 @@ class SnapshotPayloadTest {
     }
 
     @Test
-    void rejectsDirectoryLayoutEvenWithMatchingManifestWithoutModifyingIt() throws Exception {
+    void rejectsLocalCacheAsTransferEvenWithMatchingManifestWithoutModifyingIt() throws Exception {
         Path old = Files.createDirectory(root.resolve("old"));
         Path world = Files.createDirectory(old.resolve("world"));
         Files.writeString(world.resolve("level.dat"), "old");

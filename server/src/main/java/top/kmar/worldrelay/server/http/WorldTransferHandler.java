@@ -8,6 +8,7 @@ import top.kmar.worldrelay.server.json.JsonWriter;
 import top.kmar.worldrelay.server.world.WorldAccessException;
 import top.kmar.worldrelay.server.world.WorldStore;
 import top.kmar.worldrelay.server.world.WorldTransfers;
+import top.kmar.worldrelay.snapshot.SnapshotPayload;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -137,7 +138,7 @@ public final class WorldTransferHandler implements HttpHandler {
                     else base = reader.nextLong();
                 }
                 case "layout" -> {
-                    if (!reader.nextString().equals("flat-v1")) throw new IllegalArgumentException();
+                    if (!reader.nextString().equals(SnapshotPayload.LAYOUT)) throw new IllegalArgumentException();
                 }
                 case "manifestHash" -> hash = reader.nextString();
                 default -> throw new IllegalArgumentException("Unknown transfer field");

@@ -137,8 +137,8 @@ public final class RsyncTransfer {
     }
 
     static List<String> command(BundledRsync.Executables tools, RsyncCommand transfer, Path config) throws IOException {
-        String ssh = quote(tools.ssh().toAbsolutePath().toString().replace('\\', '/')) + " -F "
-            + quote(config.toAbsolutePath().toString().replace('\\', '/')) + " -p " + transfer.port();
+        String ssh = remoteShellPath(tools.ssh().toAbsolutePath().toString().replace('\\', '/')) + " -F "
+            + remoteShellPath(config.toAbsolutePath().toString().replace('\\', '/')) + " -p " + transfer.port();
         List<String> args = new ArrayList<>();
         args.add(tools.rsync().toAbsolutePath().toString());
         // 先确定存档总量，避免递归扫描新增目录时整体进度回退。
@@ -160,8 +160,18 @@ public final class RsyncTransfer {
         return List.copyOf(args);
     }
 
-    private static String quote(String value) throws IOException {
+    // Cygwin 在 Windows 命令行拆参时会吃掉内层双引号。rsync -e 识别单引号，连续两个表示字面单引号。
+    private static String remoteShellPath(String value) throws IOException {
+        validatePath(value);
+        return "'" + value.replace("'", "''") + "'";
+    }
+
+    private static void validatePath(String value) throws IOException {
         if (value.indexOf('"') >= 0 || value.codePoints().anyMatch(Character::isISOControl)) throw new IOException("Unsupported tool path");
+    }
+
+    private static String quote(String value) throws IOException {
+        validatePath(value);
         return "\"" + value + "\"";
     }
 

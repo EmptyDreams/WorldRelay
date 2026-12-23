@@ -166,7 +166,7 @@ final class LocalWorldFiles {
     }
 
     private static ExportSource exportPayload(Path payload, String hash) throws IOException {
-        return new ExportSource(payload, SnapshotPayload.verify(payload, hash), false);
+        return new ExportSource(payload.resolve("world"), SnapshotPayload.verifyLocal(payload, hash), false);
     }
 
     private static void writeZip(ExportSource source, SnapshotManifest manifest, Path target) throws IOException {
@@ -183,7 +183,7 @@ final class LocalWorldFiles {
                 if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Export cancelled");
                 zip.putNextEntry(new ZipEntry(entry.path() + (entry.directory() ? "/" : "")));
                 if (!entry.directory()) {
-                    Path file = source.working() ? world.resolve(entry.path()) : SnapshotPayload.file(world, entry.path());
+                    Path file = world.resolve(entry.path());
                     SnapshotFiles.requireDirectory(file.getParent());
                     digest.reset();
                     long size = 0;
@@ -223,9 +223,9 @@ final class LocalWorldFiles {
         Path staged = Files.createDirectory(target.getParent().resolve(".import-" + id));
         boolean moved = false;
         try {
-            Path world = directory ? source : staged.resolve("world");
+            Path world = directory ? source : staged.resolve("extracted");
             if (!directory) extract(source, world);
-            String hash = SnapshotPayload.pack(world, staged);
+            String hash = SnapshotPayload.packLocal(world, staged);
             if (!directory) LocalWorldCleanup.deleteTree(world);
             SnapshotFiles.forceDirectory(staged);
             Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE);

@@ -64,8 +64,9 @@ class WorldTransferHttpTest {
             assertEquals(200, before.statusCode());
             assertNull(field(before.body(), "version"));
             assertEquals(400, send(client, service, "upload", "{" + transfer + ",\"layout\":\"bad\"}", auth).statusCode());
+            assertEquals(400, send(client, service, "upload", "{" + transfer + ",\"layout\":\"flat-v1\"}", auth).statusCode());
             assertEquals(400, send(client, service, "upload", "{" + transfer + "}", auth).statusCode());
-            String layout = ",\"layout\":\"flat-v1\"";
+            String layout = ",\"layout\":\"mapped-v1\"";
             var ticket = poll(client, service, "upload", "{" + transfer + layout + "}", auth);
             assertEquals(200, ticket.statusCode());
             assertEquals("no-store", ticket.headers().firstValue("Cache-Control").orElseThrow());
@@ -77,7 +78,7 @@ class WorldTransferHttpTest {
             try (var paths = Files.walk(config().ssh().transferDirectory())) {
                 payload = paths.filter(path -> path.getFileName().toString().equals("payload")).findFirst().orElseThrow();
             }
-            Files.delete(payload.resolve("files"));
+            Files.delete(payload.resolve("world"));
             Path source = Files.createDirectory(root.resolve("source"));
             Files.writeString(source.resolve("level.dat"), "synthetic-level");
             hash = SnapshotPayload.pack(source, payload);
@@ -93,6 +94,23 @@ class WorldTransferHttpTest {
             var result = poll(client, service, "commit-status", body, auth);
             assertEquals(200, result.statusCode());
             assertEquals("1", field(result.body(), "version"));
+
+            var reserved = send(client, service, "reserve", "{\"worldId\":\"" + world + "\",\"deviceId\":\"" + device
+                + "\",\"requestId\":\"" + UUID.randomUUID() + "\"}", auth);
+            assertEquals(201, reserved.statusCode());
+            assertEquals(hash, field(reserved.body(), "manifestHash"));
+            Path keys = config().ssh().authorizedKeysFile();
+            assertFalse(Files.readString(keys).contains(" worldrelay-transfer:"));
+            String download = "{\"worldId\":\"" + world + "\",\"deviceId\":\"" + device + "\",\"sessionId\":\""
+                + field(reserved.body(), "sessionId") + "\",\"epoch\":" + field(reserved.body(), "epoch")
+                + ",\"baseVersion\":1,\"uploadId\":\"" + UUID.randomUUID() + "\",\"layout\":\"mapped-v1\"}";
+            var ticket = poll(client, service, "download", download, auth);
+            assertEquals(200, ticket.statusCode());
+            assertEquals(hash, field(ticket.body(), "manifestHash"));
+            assertFalse(transferCommand(ticket.body()).upload());
+            assertTrue(Files.readString(keys).contains(" -ro "));
+            assertEquals(200, send(client, service, "close-download", download, auth).statusCode());
+            assertFalse(Files.readString(keys).contains(" worldrelay-transfer:"));
         }
     }
 

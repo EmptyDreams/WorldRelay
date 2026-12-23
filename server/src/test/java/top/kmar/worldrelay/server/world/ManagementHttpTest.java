@@ -274,7 +274,7 @@ class ManagementHttpTest {
                 var transfer = new HashMap<>(owner);
                 transfer.put("baseVersion", 2);
                 transfer.put("uploadId", BackupTestWorld.id());
-                transfer.put("layout", "flat-v1");
+                transfer.put("layout", "mapped-v1");
                 var ticket = call(client, api, "worlds/upload", transfer, auth, 200);
                 assertTrue(Files.readString(config().ssh().authorizedKeysFile()).contains((String) ticket.get("transferId")));
                 call(client, admin, "users/disable", Map.of("username", "Dev"), null, 200);

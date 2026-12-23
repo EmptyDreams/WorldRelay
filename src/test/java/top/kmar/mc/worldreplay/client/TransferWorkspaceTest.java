@@ -8,6 +8,7 @@ import top.kmar.mc.worldreplay.sync.BundledRsync;
 import top.kmar.mc.worldreplay.sync.RsyncMode;
 import top.kmar.worldrelay.snapshot.SnapshotPayload;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
@@ -57,23 +58,63 @@ class TransferWorkspaceTest {
     }
 
     @Test
+    void missingLevelCanBeRepairedAndPartialCopiesCannotBecomeLocalSnapshots() throws Exception {
+        Path world = Files.createDirectory(base.resolve("input"));
+        Files.writeString(world.resolve("level.dat"), "level");
+        Files.writeString(world.resolve("other.dat"), "retained");
+        Path cache = Files.createDirectory(base.resolve("cache"));
+        String hash = SnapshotPayload.packLocal(world, cache);
+        Files.delete(cache.resolve("world/level.dat"));
+        assertThrows(IOException.class, () -> SnapshotPayload.prepareUpload(cache, hash, base.resolve("bad-upload")));
+
+        Path partial = base.resolve("partial");
+        SnapshotPayload.seedDownload(cache, partial);
+        assertEquals("retained", Files.readString(partial.resolve("world/other.dat")));
+        assertThrows(IOException.class, () -> SnapshotPayload.finishDownload(partial, hash));
+        Path retry = base.resolve("retry");
+        SnapshotPayload.seedDownload(partial, retry);
+        Files.writeString(retry.resolve("world/level.dat"), "level");
+        assertThrows(IOException.class, () -> SnapshotPayload.verifyLocal(retry, hash));
+        SnapshotPayload.finishDownload(retry, hash);
+        SnapshotPayload.verifyLocal(retry, hash);
+        assertFalse(Files.exists(cache.resolve("world/level.dat")));
+        assertFalse(Files.exists(partial.resolve("world/level.dat")));
+    }
+
+    @Test
     @EnabledOnOs(OS.WINDOWS)
-    void defaultUsesGameVolumeAndBundledRsyncOnlySeesShortAsciiNames() throws Exception {
+    void bundledCwRsyncKeepsOriginalPathsAndOnlyMapsOverflowInWorkspace() throws Exception {
         Path game = base.resolve("game");
         assertEquals(game.getRoot().resolve(".worldrelay"), settings("").temporaryRoot(game));
         Path world = Files.createDirectories(game.resolve("nested/".repeat(36)).resolve("world"));
-        String name = "mod/empty/存存存存存存.nbt";
+        String name = "mod/".repeat(55) + "中文 测试🚃.nbt";
         Files.createDirectories(world.resolve(name).getParent());
         Files.writeString(world.resolve(name), "content");
         Files.writeString(world.resolve("level.dat"), "level");
         String other = "存".repeat(120) + ".nbt";
         Files.writeString(world.resolve(other), "long");
+        String longDirectory = "目".repeat(86);
+        Files.createDirectories(world.resolve(longDirectory + "/empty"));
+        Files.writeString(world.resolve(longDirectory + "/data"), "child");
+        String limit = "测".repeat(85);
+        Files.writeString(world.resolve(limit), "255 bytes");
         assertTrue(world.resolve(other).toString().length() > 260);
         Path durable = Files.createDirectory(game.resolve("snapshot"));
-        String hash = SnapshotPayload.pack(world, durable);
+        String hash = SnapshotPayload.packLocal(world, durable);
+        SnapshotPayload.verifyLocal(durable, hash);
+        assertTrue(Files.exists(durable.resolve("world").resolve(other)));
+        assertFalse(Files.exists(durable.resolve("mapped")));
         Path cache = Files.createDirectory(game.resolve("cache"));
-        try (var work = TransferWorkspace.open(game, settings(base.resolve("temp").toString()))) {
-            SnapshotPayload.copyVerified(durable, hash, work.payload);
+        try (var work = TransferWorkspace.open(game, settings(base.resolve("测试 temp").toString()))) {
+            SnapshotPayload.prepareUpload(durable, hash, work.payload);
+            SnapshotPayload.verify(work.payload, hash);
+            assertTrue(Files.exists(work.payload.resolve("world").resolve(name)));
+            assertTrue(Files.exists(work.payload.resolve("world").resolve(limit)));
+            assertFalse(Files.exists(work.payload.resolve("world").resolve(other)));
+            assertFalse(Files.exists(work.payload.resolve("world").resolve(longDirectory)));
+            try (var mapped = Files.list(work.payload.resolve("mapped"))) {
+                assertEquals(2, mapped.count());
+            }
             var tools = BundledRsync.extract(work.root);
             var process = new ProcessBuilder(tools.rsync().toString(), "-rt", "--no-inc-recursive",
                 "--checksum", "--no-whole-file", "--partial", "--delete-delay", "--", "./data/", "./received/")
@@ -84,11 +125,21 @@ class TransferWorkspaceTest {
             } finally {
                 process.destroyForcibly();
             }
-            TransferWorkspace.installDownload(work.root.resolve("received"), cache);
+            Path received = work.root.resolve("received");
+            SnapshotPayload.finishDownload(received, hash);
+            TransferWorkspace.installDownload(received, cache);
         }
-        Path restored = game.resolve("restored");
-        SnapshotPayload.restore(cache, hash, restored);
+        SnapshotPayload.verifyLocal(cache, hash);
+        assertFalse(Files.exists(cache.resolve("mapped")));
+        Path restored = cache.resolve("world");
         assertEquals("content", Files.readString(restored.resolve(name)));
         assertEquals("long", Files.readString(restored.resolve(other)));
+        assertTrue(Files.isDirectory(restored.resolve(longDirectory + "/empty")));
+        assertEquals("child", Files.readString(restored.resolve(longDirectory + "/data")));
+        assertEquals("255 bytes", Files.readString(restored.resolve(limit)));
+        Path seed = game.resolve("seed");
+        SnapshotPayload.seedDownload(cache, seed);
+        SnapshotPayload.verify(seed, hash);
+        assertEquals("long", Files.readString(SnapshotPayload.file(seed, other)));
     }
 }

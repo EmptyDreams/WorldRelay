@@ -6,6 +6,8 @@ import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
 import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream;
 import org.apache.commons.compress.archivers.zip.UnixStat;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import top.kmar.mc.worldreplay.sync.RsyncMode;
 import top.kmar.worldrelay.snapshot.SnapshotFiles;
@@ -61,6 +63,28 @@ class LocalWorldFilesTest {
         zip.putNextEntry(new ZipEntry(name));
         zip.write(text.getBytes(StandardCharsets.UTF_8));
         zip.closeEntry();
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void cacheAndZipRetainOriginalNamesOutsideTransfers() throws Exception {
+        var store = store("https://relay:443", world);
+        String name = "mod/" + "存".repeat(90) + ".nbt";
+        Path archive = game.resolve("import.zip");
+        try (var output = new ZipOutputStream(Files.newOutputStream(archive))) {
+            entry(output, "level.dat", "level");
+            entry(output, name, "mod-data");
+        }
+        LocalWorldFiles.importSnapshot(store, archive);
+        var cache = requireCache(store);
+        assertEquals("mod-data", Files.readString(cache.payload().resolve("world").resolve(name)));
+        assertFalse(Files.exists(cache.payload().resolve("mapped")));
+        Path exported = game.resolve("export.zip");
+        LocalWorldFiles.exportSnapshot(store, exported, false);
+        try (var zip = new java.util.zip.ZipFile(exported.toFile())) {
+            assertNotNull(zip.getEntry(name));
+            assertTrue(zip.stream().noneMatch(entry -> entry.getName().startsWith("mapped/")));
+        }
     }
 
     /** 导出的 ZIP 包含完整世界、模组数据和空目录，可重新导入；不会混入传输记录或未完成下载。 */
@@ -167,7 +191,7 @@ class LocalWorldFilesTest {
         assertFalse(Files.exists(previous.payload()));
         assertEquals("new-cache", Files.readString(SnapshotPayload.file(cache.payload(), "level.dat")));
         assertEquals("mod-data", Files.readString(SnapshotPayload.file(cache.payload(), "dimensions/example/moon/data/地图.dat")));
-        assertTrue(SnapshotPayload.verify(cache.payload(), cache.hash()).entries().stream()
+        assertTrue(SnapshotPayload.verifyLocal(cache.payload(), cache.hash()).entries().stream()
             .anyMatch(entry -> entry.directory() && entry.path().equals("empty")));
         assertFalse(Files.exists(SnapshotPayload.file(cache.payload(), "session.lock")));
         assertTrue(Files.exists(fresh.resolve("level.dat")));
@@ -179,7 +203,7 @@ class LocalWorldFilesTest {
     void committedSessionCleanupKeepsNewlyImportedCache() throws Exception {
         var store = store("https://relay:443", world);
         Path payload = store.transfer(7, "upload");
-        String hash = SnapshotPayload.pack(source("committed"), payload);
+        String hash = SnapshotPayload.packLocal(source("committed"), payload);
         var committed = session(LocalWorldSession.Stage.COMMITTED).uploading(id(), hash)
             .with(LocalWorldSession.Stage.COMMITTED, "world");
         store.write(committed);

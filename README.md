@@ -47,7 +47,7 @@ WorldRelay 把这四件事交给程序：**最新进度永远只有一份，托�
 | 角色 | 要求 |
 | --- | --- |
 | 游戏 | Minecraft 1.21.1 + NeoForge |
-| 玩家 | 所有人安装模组（非 windows_x64 环境需自行安装 rsync） |
+| 玩家 | 所有人安装模组。Windows x64 已内置 cwRsync 和 OpenSSH，无需另装 Cygwin。其他平台需提供 rsync 和 ssh |
 | 服务端 | Linux x64 / ARM64；原生版不需要 Java，JAR 版需要 Java 21+，依赖 `rrsync` |
 | 网络 | 一台公网可达的小服务器；推荐使用其它工具提供 HTTPS |
 

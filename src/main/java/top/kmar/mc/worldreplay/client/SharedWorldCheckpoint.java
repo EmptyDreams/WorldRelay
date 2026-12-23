@@ -63,7 +63,7 @@ final class SharedWorldCheckpoint {
     static String copy(Path source, Path payload) throws IOException {
         var before = fileState(source);
         Files.createDirectory(payload);
-        String hash = SnapshotPayload.pack(source, payload);
+        String hash = SnapshotPayload.packLocal(source, payload);
         if (!before.equals(fileState(source))) throw new IOException("World files changed during checkpoint copy");
         return hash;
     }
